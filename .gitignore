@@ -1,0 +1,44 @@
+# --- PlatformIO & Arduino ---
+.pio/
+.pioenvs/
+.piolibdeps/
+build/
+*.hex
+*.bin
+*.elf
+*.map
+*.o
+*.d
+*.a
+
+# --- Secrets / Wi-Fi Credentials ---
+firmware/secrets.h
+firmware/include/secrets.h
+firmware/src/secrets.h
+*.env
+.env*
+
+# --- VS Code & IDEs ---
+.vscode/
+.idea/
+*.code-workspace
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+
+# --- Autodesk Fusion 360 / CAD Temp Files ---
+*.f3d.bak
+*.f3z.bak
+*.tmp
+*.bak
+~$*
+*.log
+
+# --- Operating Systems ---
+.DS_Store
+Thumbs.db
+Desktop.ini
+ehthumbs.db
+*.swp
+*~
