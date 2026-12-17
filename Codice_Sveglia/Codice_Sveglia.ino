@@ -6,26 +6,24 @@
 #include <DHT.h>
 #include <Adafruit_NeoPixel.h>
 
-// Font vettoriali puliti (già inclusi in Adafruit GFX Library)
-#include <Fonts/FreeSansBold24pt7b.h>
-#include <Fonts/FreeSansBold18pt7b.h>
-#include <Fonts/FreeSansBold12pt7b.h>
-#include <Fonts/FreeSans9pt7b.h>
+#include "config_manager.h"
+#include "speedtest_service.h"
+#include "weather_service.h"
+#include "web_portal.h"
+#include "ui_theme.h"
+#include "ui_screens.h"
 
 // ==========================================
-// 1. CONFIGURAZIONE WI-FI & SENSORE LUCE
+// 1. CONFIGURAZIONE FUSO ORARIO & SENSORE LUCE
 // ==========================================
-const char* WIFI_SSID = "Wing-Fibra";
-const char* WIFI_PASS = "baggiocostantinis18082001";
-
 // Fuso orario Italia (CET/CEST automatico)
-const char* TZ_INFO = "CET-1CEST,M3.5.0,M10.5.0/3";
+static const char* const TZ_INFO = "CET-1CEST,M3.5.0,M10.5.0/3";
 
 // Se coprendo l'LDR lo schermo si schiarisce invece di scurirsi, metti 'true'
 #define LDR_INVERT false
 
 // ==========================================
-// 2. PINOUT DEFINITIVO ESP32-S3
+// 2. PINOUT DEFINITIVO ESP32-S3 (NON MODIFICARE)
 // ==========================================
 #define TFT_CS     10
 #define TFT_RST    9
@@ -48,452 +46,601 @@ const char* TZ_INFO = "CET-1CEST,M3.5.0,M10.5.0/3";
 #define NUM_LEDS   6
 
 // ==========================================
-// 3. OGGETTI HARDWARE
+// 3. OGGETTI HARDWARE & SERVIZI
 // ==========================================
 Adafruit_ST7789 tft = Adafruit_ST7789(TFT_CS, TFT_DC, TFT_RST);
 DHT dht(DHT_PIN, DHT_TYPE);
 Adafruit_NeoPixel strip(NUM_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
 
-// ==========================================
-// 4. PALETTE COLORI (RGB565) - STILE MINIMAL
-// ==========================================
-struct Theme {
-  uint16_t bg;
-  uint16_t card;
-  uint16_t textPrimary;
-  uint16_t textMuted;
-  uint16_t accent;
-  uint16_t divider;
-  uint16_t okColor;
-};
-
-const Theme LIGHT_THEME = {
-  0xF79E, // #F5F2EB Crema caldo
-  0xEF3B, // #EAE4DA Card morbida
-  0x2104, // #222222 Antracite
-  0x73AE, // #757575 Grigio caldo
-  0xE323, // #E5651A Arancione Braun
-  0xDEDB, // #DCD9D0 Divisore
-  0x3CA9  // #3D964D Verde salvia
-};
-
-const Theme DARK_THEME = {
-  0x10A2, // #121414 Nero opaco
-  0x2125, // #212428 Card scura
-  0xF7BE, // #F5F5F0 Bianco caldo
-  0x8C71, // #8C8E8C Grigio chiaro
-  0xFC80, // #FF9000 Ambra caldo
-  0x3186, // #333333 Divisore
-  0x4D8B  // #4BB25C Verde morbido
-};
-
-bool darkMode = false;
-Theme th = LIGHT_THEME;
+ConfigManager configMgr;
+AppConfig appCfg;
+WeatherService weatherSvc;
+SpeedtestService speedtestSvc;
+WebPortal webPortal;
+UiRenderer ui;
+History24h history24h;
 
 // ==========================================
-// 5. STATO APPLICAZIONE
+// 4. STATO APPLICAZIONE
 // ==========================================
-enum Page { PAGE_CLOCK = 0, PAGE_POMODORO = 1, PAGE_CLIMATE = 2 };
-Page currentPage = PAGE_CLOCK;
+UiState uiState;
+UiState prevUiState;
 bool needsFullRedraw = true;
 
-// Sensori
-float currentTemp = 21.0;
-float currentHum = 50.0;
+// Temporizzazioni non bloccanti (tutte unsigned long per rollover sicuro)
 unsigned long lastDhtRead = 0;
 unsigned long lastLdrRead = 0;
-int smoothLdr = 2000;
-
-// Orologio
-int lastMinute = -1;
-int lastSecond = -1;
-bool wifiConnected = false;
-
-// Pomodoro
-int pomoMinutes = 25;
-int pomoSecondsLeft = 25 * 60;
-bool pomoRunning = false;
-bool pomoEditMode = false; // Attivabile con doppio click
+unsigned long lastLedAnim = 0;
+unsigned long lastClockPoll = 0;
 unsigned long lastPomoTick = 0;
+unsigned long lastWifiCheck = 0;
+unsigned long lastHistorySample = 0;
+bool firstHistoryPushed = false;
+
+int smoothLdr = 2000;
+uint16_t rainbowHue = 0;
+
+// Sveglia attiva (alba graduale + melodia)
+bool alarmRinging = false;
+unsigned long alarmStartMs = 0;
+unsigned long lastAlarmMelodyMs = 0;
+int lastAlarmTriggerMinuteOfDay = -1;
 
 // Encoder & Gestione Click / Doppio Click / Pressione Lunga
 int lastEncClk = HIGH;
+unsigned long lastEncMs = 0;
 bool btnPressed = false;
 bool longPressHandled = false;
 unsigned long btnDownTime = 0;
 int clickCount = 0;
 unsigned long lastReleaseTime = 0;
 
-const char* GIORNI[] = {"DOM", "LUN", "MAR", "MER", "GIO", "VEN", "SAB"};
-const char* MESI[]   = {"GEN", "FEB", "MAR", "APR", "MAG", "GIU", "LUG", "AGO", "SET", "OTT", "NOV", "DIC"};
-
 // ==========================================
-// 6. AUDIO (BUZZER)
+// 5. AUDIO NON BLOCCANTE (BUZZER)
 // ==========================================
-void beepClick() {
-  tone(BUZZER_PIN, 2400, 15);
-}
+struct ToneStep {
+  uint16_t freq;
+  uint16_t durMs;
+  uint16_t gapMs;
+};
 
-void beepConfirm() {
-  tone(BUZZER_PIN, 1800, 35);
-  delay(45);
-  tone(BUZZER_PIN, 2600, 50);
-}
+static const ToneStep TONE_CLICK[]   = {{2400, 15, 0}};
+static const ToneStep TONE_CONFIRM[] = {{1800, 35, 10}, {2600, 50, 0}};
+static const ToneStep TONE_POMO[]    = {{2000, 140, 70}, {2000, 140, 70}, {2400, 220, 0}};
+static const ToneStep TONE_WAKEUP[]  = {
+  {1047, 130, 50}, {1319, 130, 50}, {1568, 160, 70}, {2093, 240, 0}
+};
 
-void beepAlarm() {
-  for (int i = 0; i < 3; i++) {
-    tone(BUZZER_PIN, 2000, 150);
-    delay(220);
+const ToneStep* activeSeq = nullptr;
+uint8_t activeSeqLen = 0;
+uint8_t activeSeqIdx = 0;
+unsigned long activeStepStart = 0;
+
+void startToneSeq(const ToneStep* seq, uint8_t len, unsigned long now, bool forceAudio) {
+  if (!forceAudio) {
+    if (!appCfg.buzzerEnabled || uiState.nightActive) return;
+  }
+  activeSeq = seq;
+  activeSeqLen = len;
+  activeSeqIdx = 0;
+  activeStepStart = now;
+  if (len > 0 && seq[0].freq > 0) {
+    tone(BUZZER_PIN, seq[0].freq, seq[0].durMs);
   }
 }
 
+void stopBuzzer() {
+  activeSeq = nullptr;
+  activeSeqLen = 0;
+  noTone(BUZZER_PIN);
+}
+
+void updateBuzzer(unsigned long now) {
+  if (!activeSeq || activeSeqIdx >= activeSeqLen) return;
+  const unsigned long stepTotal = (unsigned long)activeSeq[activeSeqIdx].durMs +
+                                  (unsigned long)activeSeq[activeSeqIdx].gapMs;
+  if (now - activeStepStart >= stepTotal) {
+    activeSeqIdx++;
+    if (activeSeqIdx < activeSeqLen) {
+      activeStepStart = now;
+      if (activeSeq[activeSeqIdx].freq > 0) {
+        tone(BUZZER_PIN, activeSeq[activeSeqIdx].freq, activeSeq[activeSeqIdx].durMs);
+      }
+    } else {
+      activeSeq = nullptr;
+      activeSeqLen = 0;
+    }
+  }
+}
+
+inline void beepClick(unsigned long now)   { startToneSeq(TONE_CLICK, 1, now, false); }
+inline void beepConfirm(unsigned long now) { startToneSeq(TONE_CONFIRM, 2, now, false); }
+inline void beepPomoDone(unsigned long now){ startToneSeq(TONE_POMO, 3, now, false); }
+
 // ==========================================
-// 7. LED UNDERGLOW & LUMINOSITÀ AUTOMATICA
+// 6. SINCRONIZZAZIONE STATO UI <-> CONFIG
 // ==========================================
-void updateLighting() {
+void syncUiFromConfig() {
+  uiState.darkMode       = appCfg.darkMode;
+  uiState.buzzerEnabled  = appCfg.buzzerEnabled;
+  uiState.autoBrightness = appCfg.autoBrightness;
+  uiState.tftRotation    = appCfg.tftRotation;
+  uiState.ledPreset      = appCfg.ledPreset;
+  uiState.ledBrightness  = appCfg.ledBrightness;
+  uiState.ledCustomR     = appCfg.ledCustomR;
+  uiState.ledCustomG     = appCfg.ledCustomG;
+  uiState.ledCustomB     = appCfg.ledCustomB;
+  uiState.alarmEnabled   = appCfg.alarmEnabled;
+  uiState.alarmHour      = appCfg.alarmHour;
+  uiState.alarmMinute    = appCfg.alarmMinute;
+  uiState.pomoMinutes    = appCfg.pomoMinutes;
+  strncpy(uiState.weatherCity, appCfg.weatherCity, sizeof(uiState.weatherCity) - 1);
+  uiState.weatherCity[sizeof(uiState.weatherCity) - 1] = '\0';
+}
+
+void updateIpString() {
+  IPAddress ip = webPortal.isApMode() ? WiFi.softAPIP() : WiFi.localIP();
+  snprintf(uiState.ipStr, sizeof(uiState.ipStr), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+}
+
+// ==========================================
+// 7. BACKLIGHT & LED WS2812B (PRESET + ALBA + NOTTE)
+// ==========================================
+void updateBacklight() {
   int raw = analogRead(LDR_PIN);
   if (LDR_INVERT) raw = 4095 - raw;
-
   smoothLdr = (smoothLdr * 7 + raw * 3) / 10;
 
-  int tftBri = map(constrain(smoothLdr, 300, 3600), 300, 3600, 50, 255);
+  int tftBri;
+  if (appCfg.autoBrightness) {
+    const int clampedLdr = constrain(smoothLdr, 300, 3600);
+    tftBri = map(clampedLdr, 300, 3600, 45, 255);
+  } else {
+    tftBri = appCfg.manualBrightness;
+  }
+  if (uiState.nightActive && !alarmRinging && tftBri > 55) {
+    tftBri = 55;
+  }
   analogWrite(TFT_LED, tftBri);
+}
 
-  int ledBri = map(constrain(smoothLdr, 300, 3600), 300, 3600, 18, 85);
-  if (darkMode) ledBri = min(ledBri, 35);
+void updateLeds(unsigned long now) {
+  // Effetto alba graduale durante la sveglia (60 secondi)
+  if (alarmRinging) {
+    const unsigned long elapsed = now - alarmStartMs;
+    float prog = (float)elapsed / 60000.0f;
+    if (prog > 1.0f) prog = 1.0f;
 
-  strip.setBrightness(ledBri);
-  uint32_t col = pomoRunning ? strip.Color(255, 100, 15) : strip.Color(255, 175, 80);
-  for (int i = 0; i < NUM_LEDS; i++) {
-    strip.setPixelColor(i, col);
+    const uint8_t bri = (uint8_t)(25.0f + prog * 220.0f);
+    const uint8_t r = 255;
+    const uint8_t g = (uint8_t)(45.0f + prog * 175.0f);
+    const uint8_t b = (uint8_t)(prog * 140.0f);
+
+    strip.setBrightness(bri);
+    const uint32_t col = strip.Color(r, g, b);
+    for (int i = 0; i < NUM_LEDS; i++) strip.setPixelColor(i, col);
+    strip.show();
+    return;
+  }
+
+  // Modalità Notte o preset Spento -> LED spenti
+  if (uiState.nightActive || appCfg.ledPreset == LED_PRESET_OFF) {
+    strip.setBrightness(0);
+    strip.clear();
+    strip.show();
+    return;
+  }
+
+  uint8_t bri = appCfg.ledBrightness;
+  if (appCfg.autoBrightness) {
+    const int clampedLdr = constrain(smoothLdr, 300, 3600);
+    const int scale = map(clampedLdr, 300, 3600, 35, 100);
+    bri = (uint8_t)((bri * scale) / 100);
+    if (bri < 8) bri = 8;
+  }
+  if (appCfg.darkMode && bri > 90) {
+    bri = 90;
+  }
+  strip.setBrightness(bri);
+
+  if (appCfg.ledPreset == LED_PRESET_RAINBOW) {
+    rainbowHue += 384;
+    for (int i = 0; i < NUM_LEDS; i++) {
+      const uint16_t h = rainbowHue + (uint16_t)(i * (65536 / NUM_LEDS));
+      strip.setPixelColor(i, strip.gamma32(strip.ColorHSV(h, 230, 255)));
+    }
+  } else {
+    uint32_t col;
+    if (uiState.pomoRunning && appCfg.ledPreset == LED_PRESET_WARM_BRAUN) {
+      col = strip.Color(255, 95, 15);
+    } else {
+      switch (appCfg.ledPreset) {
+        case LED_PRESET_WARM_BRAUN:   col = strip.Color(255, 175, 80); break;
+        case LED_PRESET_FOCUS_ORANGE: col = strip.Color(255, 95, 15);  break;
+        case LED_PRESET_RELAX_BLUE:   col = strip.Color(50, 140, 255); break;
+        case LED_PRESET_CUSTOM_WEB:   col = strip.Color(appCfg.ledCustomR, appCfg.ledCustomG, appCfg.ledCustomB); break;
+        default:                      col = strip.Color(255, 175, 80); break;
+      }
+    }
+    for (int i = 0; i < NUM_LEDS; i++) strip.setPixelColor(i, col);
   }
   strip.show();
 }
 
 // ==========================================
-// 8. HELPER GRAFICI (CENTRATURA FONT PULITA)
+// 8. ORA, SVEGLIA E MODALITÀ NOTTE
 // ==========================================
-void drawCenteredText(const char* text, int centerX, int baselineY, const GFXfont* font, uint16_t color) {
-  tft.setFont(font);
-  tft.setTextSize(1);
-  tft.setTextColor(color);
-  int16_t x1, y1;
-  uint16_t w, h;
-  tft.getTextBounds(text, 0, baselineY, &x1, &y1, &w, &h);
-  tft.setCursor(centerX - (w / 2) - x1, baselineY);
-  tft.print(text);
+void stopAlarm() {
+  if (!alarmRinging) return;
+  alarmRinging = false;
+  uiState.alarmRinging = false;
+  stopBuzzer();
 }
 
-void drawPageDots() {
-  int startX = 140;
-  int y = 228;
-  for (int i = 0; i < 3; i++) {
-    if (i == (int)currentPage) {
-      tft.fillRoundRect(startX + i * 18 - 6, y - 3, 16, 6, 3, th.accent);
-    } else {
-      tft.fillCircle(startX + i * 18 + 2, y, 3, th.divider);
-    }
-  }
-}
-
-void drawWifiBadge(int x, int y, bool connected) {
-  tft.fillRoundRect(x, y, 54, 22, 11, th.card);
-  uint16_t dotCol = connected ? th.okColor : th.accent;
-  tft.fillCircle(x + 12, y + 11, 4, dotCol);
-  tft.setFont(&FreeSans9pt7b);
-  tft.setTextSize(1);
-  tft.setTextColor(th.textMuted);
-  tft.setCursor(x + 22, y + 16);
-  tft.print(connected ? "ON" : "NO");
-}
-
-// ==========================================
-// 9. PAGINA 1: OROLOGIO MINIMAL
-// ==========================================
-void drawClockStatic() {
-  tft.fillScreen(th.bg);
-
-  // Badge Wi-Fi in alto a destra
-  drawWifiBadge(248, 14, wifiConnected);
-
-  // Card principale centrale per l'orologio
-  tft.fillRoundRect(18, 46, 284, 96, 18, th.card);
-
-  // Due mini-card arrotondate in basso per Temp & Umidità
-  tft.fillRoundRect(18, 154, 136, 56, 14, th.card);
-  tft.fillRoundRect(166, 154, 136, 56, 14, th.card);
-
-  tft.setFont(&FreeSans9pt7b);
-  tft.setTextColor(th.textMuted);
-  tft.setCursor(32, 174);  tft.print("TEMP");
-  tft.setCursor(180, 174); tft.print("UMIDITA");
-
-  drawPageDots();
-  lastMinute = -1;
-}
-
-void updateClockDynamic() {
+void pollClockAndAlarm(unsigned long now) {
   struct tm timeinfo;
-  bool hasTime = getLocalTime(&timeinfo, 10);
+  if (getLocalTime(&timeinfo, 0)) {
+    uiState.hasValidTime = true;
+    uiState.hour   = (uint8_t)timeinfo.tm_hour;
+    uiState.minute = (uint8_t)timeinfo.tm_min;
+    uiState.second = (uint8_t)timeinfo.tm_sec;
+    uiState.wday   = (uint8_t)timeinfo.tm_wday;
+    uiState.mday   = (uint8_t)timeinfo.tm_mday;
+    uiState.mon    = (uint8_t)timeinfo.tm_mon;
 
-  int h = hasTime ? timeinfo.tm_hour : 16;
-  int m = hasTime ? timeinfo.tm_min  : 24;
-  int s = hasTime ? timeinfo.tm_sec  : (millis() / 1000) % 60;
+    uiState.nightActive = ConfigManager::isInNightWindow(appCfg, uiState.hour);
 
-  // Aggiorna data in alto a sinistra e ora centrale al cambio minuto
-  if (m != lastMinute) {
-    lastMinute = m;
-
-    // Data in alto a sinistra
-    tft.fillRect(18, 12, 220, 26, th.bg);
-    tft.setFont(&FreeSans9pt7b);
-    tft.setTextColor(th.textMuted);
-    tft.setCursor(22, 30);
-    if (hasTime) {
-      char dateBuf[24];
-      snprintf(dateBuf, sizeof(dateBuf), "%s  %d %s",
-               GIORNI[timeinfo.tm_wday], timeinfo.tm_mday, MESI[timeinfo.tm_mon]);
-      tft.print(dateBuf);
-    } else {
-      tft.print("SINCRONIZZAZIONE...");
-    }
-
-    // Ora grande centrata nella card (senza effetto pixel)
-    tft.fillRoundRect(30, 56, 260, 76, 12, th.card);
-    char timeBuf[8];
-    snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d", h, m);
-    drawCenteredText(timeBuf, 160, 112, &FreeSansBold24pt7b, th.textPrimary);
-  }
-
-  // Pallino secondi pulsante discreto in basso a destra nella card ora
-  if (s != lastSecond) {
-    lastSecond = s;
-    uint16_t dotCol = (s % 2 == 0) ? th.accent : th.card;
-    tft.fillCircle(284, 124, 4, dotCol);
-  }
-
-  // Valori Temperatura e Umidità nelle due card inferiori
-  tft.fillRect(28, 178, 116, 28, th.card);
-  char tBuf[12];
-  snprintf(tBuf, sizeof(tBuf), "%.1f C", currentTemp);
-  drawCenteredText(tBuf, 86, 200, &FreeSansBold12pt7b, th.textPrimary);
-
-  tft.fillRect(176, 178, 116, 28, th.card);
-  char hBuf[12];
-  snprintf(hBuf, sizeof(hBuf), "%d%%", (int)currentHum);
-  drawCenteredText(hBuf, 234, 200, &FreeSansBold12pt7b, th.textPrimary);
-}
-
-// ==========================================
-// 10. PAGINA 2: POMODORO FOCUS
-// ==========================================
-void drawPomodoroStatic() {
-  tft.fillScreen(th.bg);
-
-  tft.setFont(&FreeSans9pt7b);
-  tft.setTextColor(th.textMuted);
-  tft.setCursor(22, 30);
-  tft.print("POMODORO FOCUS");
-
-  // Card centrale timer
-  tft.fillRoundRect(24, 48, 272, 102, 18, th.card);
-
-  drawPageDots();
-}
-
-void updatePomodoroDynamic() {
-  int mm = pomoSecondsLeft / 60;
-  int ss = pomoSecondsLeft % 60;
-
-  // Ridisegna card centrale (con bordo arancione se in modalità modifica durata)
-  tft.fillRoundRect(24, 48, 272, 102, 18, th.card);
-  if (pomoEditMode) {
-    tft.drawRoundRect(24, 48, 272, 102, 18, th.accent);
-    tft.drawRoundRect(25, 49, 270, 100, 17, th.accent);
-  }
-
-  // Numeri timer
-  char buf[8];
-  snprintf(buf, sizeof(buf), "%02d:%02d", mm, ss);
-  uint16_t numCol = (pomoRunning || pomoEditMode) ? th.accent : th.textPrimary;
-  drawCenteredText(buf, 160, 106, &FreeSansBold24pt7b, numCol);
-
-  // Barra di progresso arrotondata dentro la card
-  int barX = 48, barY = 128, barW = 224, barH = 8;
-  tft.fillRoundRect(barX, barY, barW, barH, 4, th.bg);
-  float progress = (float)pomoSecondsLeft / (float)(pomoMinutes * 60);
-  int fillW = max(8, (int)(barW * progress));
-  tft.fillRoundRect(barX, barY, fillW, barH, 4, th.accent);
-
-  // Pillola stato/azione in basso
-  tft.fillRect(20, 162, 280, 44, th.bg);
-  uint16_t pillBg = pomoRunning ? th.accent : th.card;
-  uint16_t pillTxt = pomoRunning ? th.bg : th.textPrimary;
-  tft.fillRoundRect(56, 166, 208, 36, 18, pillBg);
-
-  if (pomoEditMode) {
-    drawCenteredText("RUOTA MINUTI  |  CLICK OK", 160, 190, &FreeSans9pt7b, th.accent);
-  } else if (pomoRunning) {
-    drawCenteredText("IN CORSO  (CLICK PAUSA)", 160, 190, &FreeSans9pt7b, pillTxt);
-  } else {
-    drawCenteredText("START  |  2x CLICK DURATA", 160, 190, &FreeSans9pt7b, pillTxt);
-  }
-}
-
-// ==========================================
-// 11. PAGINA 3: AMBIENTE / CLIMA
-// ==========================================
-void drawClimateStatic() {
-  tft.fillScreen(th.bg);
-
-  tft.setFont(&FreeSans9pt7b);
-  tft.setTextColor(th.textMuted);
-  tft.setCursor(22, 30);
-  tft.print("AMBIENTE STANZA");
-
-  // Due grandi card arrotondate
-  tft.fillRoundRect(18, 48, 136, 106, 18, th.card);
-  tft.fillRoundRect(166, 48, 136, 106, 18, th.card);
-
-  tft.setFont(&FreeSans9pt7b);
-  tft.setTextColor(th.textMuted);
-  drawCenteredText("TEMPERATURA", 86, 72, &FreeSans9pt7b, th.textMuted);
-  drawCenteredText("UMIDITA", 234, 72, &FreeSans9pt7b, th.textMuted);
-
-  drawPageDots();
-}
-
-void updateClimateDynamic() {
-  // Valore Temperatura
-  tft.fillRect(26, 86, 120, 56, th.card);
-  char tBuf[10];
-  snprintf(tBuf, sizeof(tBuf), "%.1f", currentTemp);
-  drawCenteredText(tBuf, 80, 126, &FreeSansBold18pt7b, th.textPrimary);
-  tft.setFont(&FreeSans9pt7b);
-  tft.setTextColor(th.textMuted);
-  tft.setCursor(124, 112);
-  tft.print("C");
-
-  // Valore Umidità
-  tft.fillRect(174, 86, 120, 56, th.card);
-  char hBuf[10];
-  snprintf(hBuf, sizeof(hBuf), "%d%%", (int)currentHum);
-  drawCenteredText(hBuf, 234, 126, &FreeSansBold18pt7b, th.textPrimary);
-
-  // Pillola Comfort in basso
-  tft.fillRoundRect(18, 168, 284, 38, 19, th.card);
-  if (currentHum < 35) {
-    tft.fillCircle(42, 187, 5, th.accent);
-    drawCenteredText("ARIA SECCA", 168, 193, &FreeSans9pt7b, th.accent);
-  } else if (currentHum > 65) {
-    tft.fillCircle(42, 187, 5, th.accent);
-    drawCenteredText("AMBIENTE UMIDO", 168, 193, &FreeSans9pt7b, th.accent);
-  } else {
-    tft.fillCircle(42, 187, 5, th.okColor);
-    drawCenteredText("COMFORT IDEALE", 168, 193, &FreeSans9pt7b, th.textPrimary);
-  }
-}
-
-// ==========================================
-// 12. INPUT ENCODER (ROTAZIONE + CLICK + DOPPIO CLICK + LONG PRESS)
-// ==========================================
-void handleSingleClick() {
-  if (currentPage == PAGE_POMODORO) {
-    if (pomoEditMode) {
-      // Conferma durata ed esce dalla modifica
-      pomoEditMode = false;
-      beepConfirm();
-      updatePomodoroDynamic();
-    } else {
-      // Avvia o mette in pausa il Pomodoro
-      pomoRunning = !pomoRunning;
-      lastPomoTick = millis();
-      beepConfirm();
-      updateLighting();
-      updatePomodoroDynamic();
+    // Controllo trigger sveglia (1 volta per minuto esatto)
+    const int minOfDay = (int)uiState.hour * 60 + (int)uiState.minute;
+    if (appCfg.alarmEnabled && !alarmRinging &&
+        uiState.hour == appCfg.alarmHour && uiState.minute == appCfg.alarmMinute &&
+        lastAlarmTriggerMinuteOfDay != minOfDay) {
+      lastAlarmTriggerMinuteOfDay = minOfDay;
+      alarmRinging = true;
+      uiState.alarmRinging = true;
+      alarmStartMs = now;
+      lastAlarmMelodyMs = now;
+      startToneSeq(TONE_WAKEUP, 4, now, true);
     }
   } else {
-    // Da altre pagine: vai veloce al Pomodoro
-    beepClick();
-    currentPage = PAGE_POMODORO;
-    needsFullRedraw = true;
+    uiState.hasValidTime = false;
+    uiState.second = (uint8_t)((now / 1000UL) % 60UL);
+    uiState.nightActive = false;
+  }
+
+  // Ripete melodia ogni 2.4s finché non viene spenta (timeout sicurezza 5 min)
+  if (alarmRinging) {
+    if (now - alarmStartMs >= 300000UL) {
+      stopAlarm();
+    } else if (now - lastAlarmMelodyMs >= 2400UL) {
+      lastAlarmMelodyMs = now;
+      startToneSeq(TONE_WAKEUP, 4, now, true);
+    }
   }
 }
 
-void handleDoubleClick() {
-  if (currentPage == PAGE_POMODORO) {
-    pomoRunning = false;
-    pomoEditMode = !pomoEditMode;
-    beepConfirm();
-    updateLighting();
-    updatePomodoroDynamic();
+// ==========================================
+// 9. INPUT ENCODER (NAVIGAZIONE 4 PAGINE + MENU 3x2 + 6 SUB)
+// ==========================================
+void exitSubPage(unsigned long now) {
+  uiState.subPage = SUB_NONE;
+  uiState.subEditing = false;
+  uiState.subCursor = 0;
+  uiState.page = PAGE_MENU;
+  beepClick(now);
+}
+
+void handleRotate(int dir, unsigned long now) {
+  if (alarmRinging) {
+    stopAlarm();
+    return;
+  }
+
+  beepClick(now);
+
+  // --- A) DENTRO UNA PAGINA SECONDARIA ---
+  if (uiState.subPage != SUB_NONE) {
+    switch (uiState.subPage) {
+      case SUB_LED:
+        if (uiState.subEditing) {
+          if (uiState.subCursor == 0) {
+            appCfg.ledPreset = (uint8_t)(((int)appCfg.ledPreset + dir + LED_PRESET_COUNT) % LED_PRESET_COUNT);
+          } else if (uiState.subCursor == 1) {
+            const int nb = (int)appCfg.ledBrightness + dir * 15;
+            appCfg.ledBrightness = (uint8_t)constrain(nb, 10, 255);
+          }
+          syncUiFromConfig();
+          updateLeds(now);
+        } else {
+          uiState.subCursor = (uint8_t)(((int)uiState.subCursor + dir + 3) % 3);
+        }
+        break;
+
+      case SUB_ALARM:
+        if (uiState.subEditing) {
+          if (uiState.subCursor == 1) {
+            appCfg.alarmHour = (uint8_t)(((int)appCfg.alarmHour + dir + 24) % 24);
+          } else if (uiState.subCursor == 2) {
+            appCfg.alarmMinute = (uint8_t)(((int)appCfg.alarmMinute + dir + 60) % 60);
+          }
+          syncUiFromConfig();
+        } else {
+          uiState.subCursor = (uint8_t)(((int)uiState.subCursor + dir + 4) % 4);
+        }
+        break;
+
+      case SUB_WEATHER:
+        uiState.subCursor = (uint8_t)(((int)uiState.subCursor + dir + 2) % 2);
+        break;
+
+      case SUB_SETTINGS:
+        uiState.subCursor = (uint8_t)(((int)uiState.subCursor + dir + 6) % 6);
+        break;
+
+      case SUB_SPEEDTEST:
+        uiState.subCursor = (uint8_t)(((int)uiState.subCursor + dir + 2) % 2);
+        break;
+
+      case SUB_GRAPH:
+      case SUB_WEBINFO:
+      default:
+        break;
+    }
+    return;
+  }
+
+  // --- B) PAGINA POMODORO IN MODIFICA DURATA ---
+  if (uiState.page == PAGE_POMODORO && uiState.pomoEditMode) {
+    const int nextMin = appCfg.pomoMinutes + dir * 5;
+    appCfg.pomoMinutes = (uint8_t)constrain(nextMin, 5, 60);
+    uiState.pomoMinutes = appCfg.pomoMinutes;
+    uiState.pomoSecondsLeft = appCfg.pomoMinutes * 60;
+    return;
+  }
+
+  // --- C) MENU 3x2: SCORRE LE 6 ICONE E POI PASSA ALLA PAGINA PRINCIPALE ADIACENTE ---
+  if (uiState.page == PAGE_MENU) {
+    const int nextCursor = (int)uiState.menuCursor + dir;
+    if (nextCursor > 5) {
+      uiState.menuCursor = 0;
+      uiState.page = PAGE_CLOCK;
+    } else if (nextCursor < 0) {
+      uiState.menuCursor = 0;
+      uiState.page = PAGE_CLIMATE;
+    } else {
+      uiState.menuCursor = (uint8_t)nextCursor;
+    }
+    return;
+  }
+
+  // --- D) NAVIGAZIONE TRA LE 4 SCHERMATE PRINCIPALI ---
+  uiState.pomoEditMode = false;
+  const int nextPage = ((int)uiState.page + dir + (int)PAGE_COUNT) % (int)PAGE_COUNT;
+  uiState.page = (Page)nextPage;
+  if (uiState.page == PAGE_MENU) {
+    uiState.menuCursor = (dir > 0) ? 0 : 5;
   }
 }
 
-void handleInputs() {
-  // 1. Rotazione
-  int clkState = digitalRead(ENC_CLK);
+void handleSingleClick(unsigned long now) {
+  if (alarmRinging) {
+    stopAlarm();
+    return;
+  }
+
+  // --- A) DENTRO UNA PAGINA SECONDARIA ---
+  if (uiState.subPage != SUB_NONE) {
+    switch (uiState.subPage) {
+      case SUB_LED:
+        if (uiState.subCursor == 2) {
+          exitSubPage(now);
+        } else {
+          uiState.subEditing = !uiState.subEditing;
+          if (!uiState.subEditing) configMgr.save(appCfg);
+          beepConfirm(now);
+        }
+        break;
+
+      case SUB_ALARM:
+        if (uiState.subCursor == 0) {
+          appCfg.alarmEnabled = !appCfg.alarmEnabled;
+          syncUiFromConfig();
+          configMgr.save(appCfg);
+          beepConfirm(now);
+        } else if (uiState.subCursor == 1 || uiState.subCursor == 2) {
+          uiState.subEditing = !uiState.subEditing;
+          if (!uiState.subEditing) configMgr.save(appCfg);
+          beepConfirm(now);
+        } else {
+          exitSubPage(now);
+        }
+        break;
+
+      case SUB_WEATHER:
+        if (uiState.subCursor == 0) {
+          weatherSvc.requestRefresh();
+          beepConfirm(now);
+        } else {
+          exitSubPage(now);
+        }
+        break;
+
+      case SUB_GRAPH:
+      case SUB_WEBINFO:
+        exitSubPage(now);
+        break;
+
+      case SUB_SETTINGS:
+        switch (uiState.subCursor) {
+          case 0:
+            appCfg.darkMode = !appCfg.darkMode;
+            break;
+          case 1:
+            appCfg.buzzerEnabled = !appCfg.buzzerEnabled;
+            break;
+          case 2:
+            appCfg.autoBrightness = !appCfg.autoBrightness;
+            break;
+          case 3:
+            appCfg.tftRotation = (appCfg.tftRotation == 1) ? 3 : 1;
+            tft.setRotation(appCfg.tftRotation);
+            needsFullRedraw = true;
+            break;
+          case 4:
+            uiState.subPage = SUB_SPEEDTEST;
+            uiState.subCursor = 0;
+            uiState.subEditing = false;
+            speedtestSvc.start(uiState.wifiConnected);
+            beepConfirm(now);
+            return;
+          case 5:
+          default:
+            exitSubPage(now);
+            return;
+        }
+        syncUiFromConfig();
+        configMgr.save(appCfg);
+        updateBacklight();
+        updateLeds(now);
+        beepConfirm(now);
+        break;
+
+      case SUB_SPEEDTEST:
+        if (uiState.subCursor == 0) {
+          speedtestSvc.start(uiState.wifiConnected);
+          beepConfirm(now);
+        } else {
+          uiState.subPage = SUB_SETTINGS;
+          uiState.subCursor = 4;
+          beepClick(now);
+        }
+        break;
+
+      default:
+        exitSubPage(now);
+        break;
+    }
+    return;
+  }
+
+  // --- B) SCHERMATE PRINCIPALI ---
+  if (uiState.page == PAGE_POMODORO) {
+    if (uiState.pomoEditMode) {
+      uiState.pomoEditMode = false;
+      configMgr.save(appCfg);
+      beepConfirm(now);
+    } else {
+      uiState.pomoRunning = !uiState.pomoRunning;
+      lastPomoTick = now;
+      beepConfirm(now);
+      updateLeds(now);
+    }
+  } else if (uiState.page == PAGE_MENU) {
+    uiState.subPage = (SubPage)(uiState.menuCursor + 1);
+    uiState.subCursor = 0;
+    uiState.subEditing = false;
+    beepConfirm(now);
+  } else {
+    beepClick(now);
+    uiState.page = PAGE_POMODORO;
+  }
+}
+
+void handleDoubleClick(unsigned long now) {
+  if (alarmRinging) {
+    stopAlarm();
+    return;
+  }
+  if (uiState.subPage == SUB_NONE && uiState.page == PAGE_POMODORO) {
+    uiState.pomoRunning = false;
+    uiState.pomoEditMode = !uiState.pomoEditMode;
+    if (!uiState.pomoEditMode) {
+      configMgr.save(appCfg);
+    }
+    beepConfirm(now);
+    updateLeds(now);
+  }
+}
+
+void handleLongPress(unsigned long now) {
+  if (alarmRinging) {
+    stopAlarm();
+    return;
+  }
+  if (uiState.subPage != SUB_NONE) {
+    if (uiState.subEditing) {
+      configMgr.save(appCfg);
+    }
+    exitSubPage(now);
+  } else {
+    // Su schermate principali: cambia tema Chiaro/Scuro
+    appCfg.darkMode = !appCfg.darkMode;
+    syncUiFromConfig();
+    configMgr.save(appCfg);
+    beepConfirm(now);
+    updateLeds(now);
+  }
+}
+
+void handleInputs(unsigned long now) {
+  // 1. Rotazione encoder (con debounce 3 ms per KY-040)
+  const int clkState = digitalRead(ENC_CLK);
   if (clkState != lastEncClk && clkState == LOW) {
-    int dir = (digitalRead(ENC_DT) != clkState) ? 1 : -1;
-    beepClick();
-
-    if (currentPage == PAGE_POMODORO && pomoEditMode) {
-      // Solo in modalità modifica cambia i minuti
-      pomoMinutes = constrain(pomoMinutes + dir * 5, 5, 60);
-      pomoSecondsLeft = pomoMinutes * 60;
-      updatePomodoroDynamic();
-    } else {
-      // Altrimenti scorre SEMPRE tra le 3 pagine
-      pomoEditMode = false;
-      int next = ((int)currentPage + dir + 3) % 3;
-      currentPage = (Page)next;
-      needsFullRedraw = true;
+    if (now - lastEncMs >= 3UL) {
+      lastEncMs = now;
+      const int dir = (digitalRead(ENC_DT) != clkState) ? 1 : -1;
+      handleRotate(dir, now);
     }
   }
   lastEncClk = clkState;
 
-  // 2. Pulsante
-  bool swDown = (digitalRead(ENC_SW) == LOW);
+  // 2. Pulsante encoder (Click, Doppio Click, Long Press 0.8s)
+  const bool swDown = (digitalRead(ENC_SW) == LOW);
 
   if (swDown && !btnPressed) {
     btnPressed = true;
     longPressHandled = false;
-    btnDownTime = millis();
+    btnDownTime = now;
   } else if (swDown && btnPressed && !longPressHandled) {
-    if (millis() - btnDownTime >= 800) {
-      // Pressione lunga -> Cambia tema Chiaro/Scuro
+    if (now - btnDownTime >= 800UL) {
       longPressHandled = true;
       clickCount = 0;
-      darkMode = !darkMode;
-      th = darkMode ? DARK_THEME : LIGHT_THEME;
-      beepConfirm();
-      updateLighting();
-      needsFullRedraw = true;
+      handleLongPress(now);
     }
   } else if (!swDown && btnPressed) {
     btnPressed = false;
-    if (!longPressHandled && (millis() - btnDownTime >= 35)) {
+    if (!longPressHandled && (now - btnDownTime >= 35UL)) {
       clickCount++;
-      lastReleaseTime = millis();
+      lastReleaseTime = now;
       if (clickCount == 2) {
         clickCount = 0;
-        handleDoubleClick();
+        handleDoubleClick(now);
       }
     }
   }
 
-  // Timeout per distinguere click singolo da doppio click (320 ms)
-  if (clickCount == 1 && !btnPressed && (millis() - lastReleaseTime > 320)) {
+  if (clickCount == 1 && !btnPressed && (now - lastReleaseTime > 300UL)) {
     clickCount = 0;
-    handleSingleClick();
+    handleSingleClick(now);
   }
 }
 
 // ==========================================
-// 13. SETUP & LOOP
+// 10. SETUP & LOOP
 // ==========================================
 void setup() {
   Serial.begin(115200);
+
+  memset(&uiState, 0, sizeof(uiState));
+  memset(&history24h, 0, sizeof(history24h));
+
+  configMgr.load(appCfg);
+  syncUiFromConfig();
+  uiState.page = PAGE_CLOCK;
+  uiState.subPage = SUB_NONE;
+  uiState.pomoSecondsLeft = appCfg.pomoMinutes * 60;
+  uiState.hour = 16;
+  uiState.minute = 24;
 
   pinMode(TFT_LED, OUTPUT);
   analogWrite(TFT_LED, 200);
@@ -505,82 +652,208 @@ void setup() {
   pinMode(LDR_PIN, INPUT);
 
   dht.begin();
-
   strip.begin();
   strip.show();
 
   SPI.begin(TFT_SCK, TFT_MISO, TFT_MOSI, TFT_CS);
   tft.init(240, 320);
+  tft.setSPISpeed(40000000);
   tft.invertDisplay(false);
-  tft.setRotation(1); // Metti 3 se capovolto
+  tft.setRotation(appCfg.tftRotation);
 
-  // Splash iniziale pulito
-  tft.fillScreen(th.bg);
-  tft.fillRoundRect(46, 76, 228, 88, 20, th.card);
-  drawCenteredText("DESK CLOCK", 160, 118, &FreeSansBold12pt7b, th.textPrimary);
-  drawCenteredText("Connessione Wi-Fi...", 160, 144, &FreeSans9pt7b, th.textMuted);
-
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  unsigned long t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 8000) {
-    delay(200);
+  if (!ui.begin()) {
+    Serial.println("ERRORE: impossibile allocare framebuffer grafico!");
   }
+
+  ui.drawSplash(tft, appCfg.darkMode, "Connessione Wi-Fi...");
+
+  webPortal.begin(&appCfg, &configMgr);
+
+  // Tentativo connessione Wi-Fi salvato (timeout 10s -> fallback Captive Portal)
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(appCfg.wifiSsid, appCfg.wifiPass);
+  const unsigned long t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - t0) < 10000UL) {
+    delay(100);
+  }
+
   if (WiFi.status() == WL_CONNECTED) {
-    wifiConnected = true;
+    uiState.wifiConnected = true;
+    uiState.apMode = false;
     configTzTime(TZ_INFO, "pool.ntp.org", "time.nist.gov");
+    webPortal.startStationMode();
+    weatherSvc.begin();
+  } else {
+    uiState.wifiConnected = false;
+    uiState.apMode = true;
+    webPortal.startCaptivePortal();
+    ui.drawSplash(tft, appCfg.darkMode, "AP: DeskClock-Setup");
+    delay(1200);
+  }
+  updateIpString();
+
+  // Prima lettura DHT22
+  const float initT = dht.readTemperature();
+  const float initH = dht.readHumidity();
+  if (!isnan(initT) && !isnan(initH)) {
+    uiState.tempC = initT;
+    uiState.humPct = initH;
+    uiState.sensorValid = true;
+    history24h.push(initT, initH);
+    uiState.historyCount = history24h.count;
+    firstHistoryPushed = true;
   }
 
-  updateLighting();
-  beepConfirm();
+  const unsigned long now = millis();
+  lastHistorySample = now;
+  pollClockAndAlarm(now);
+  updateBacklight();
+  updateLeds(now);
+  beepConfirm(now);
+
+  prevUiState = uiState;
   needsFullRedraw = true;
 }
 
 void loop() {
-  handleInputs();
+  const unsigned long now = millis();
 
-  if (millis() - lastLdrRead > 400) {
-    lastLdrRead = millis();
-    updateLighting();
-  }
+  // 1. Input encoder & audio non bloccante
+  handleInputs(now);
+  updateBuzzer(now);
 
-  if (millis() - lastDhtRead > 3000) {
-    lastDhtRead = millis();
-    float t = dht.readTemperature();
-    float h = dht.readHumidity();
-    if (!isnan(t) && !isnan(h)) {
-      currentTemp = t;
-      currentHum = h;
-      if (currentPage == PAGE_CLIMATE) updateClimateDynamic();
-      if (currentPage == PAGE_CLOCK) updateClockDynamic();
+  // 2. WebServer + DNS Captive Portal (non bloccante)
+  PortalLiveStatus live;
+  live.wifiConnected   = uiState.wifiConnected;
+  live.apMode          = uiState.apMode;
+  strncpy(live.ipStr, uiState.ipStr, sizeof(live.ipStr));
+  live.hasValidTime    = uiState.hasValidTime;
+  live.hour            = uiState.hour;
+  live.minute          = uiState.minute;
+  live.tempC           = uiState.tempC;
+  live.humPct          = uiState.humPct;
+  live.sensorValid     = uiState.sensorValid;
+  live.pomoSecondsLeft = uiState.pomoSecondsLeft;
+  live.pomoRunning     = uiState.pomoRunning;
+  live.alarmRinging    = alarmRinging;
+  live.nightActive     = uiState.nightActive;
+  live.weather         = uiState.weather;
+  live.speedtest       = uiState.speedtest;
+
+  webPortal.update(now, live);
+
+  const PortalChangeFlags webChanges = webPortal.consumeChanges();
+  if (webChanges.settingsChanged) {
+    syncUiFromConfig();
+    if (webChanges.rotationChanged) {
+      tft.setRotation(appCfg.tftRotation);
+      needsFullRedraw = true;
     }
+    updateBacklight();
+    updateLeds(now);
+  }
+  if (webChanges.weatherChanged) {
+    weatherSvc.requestRefresh();
+  }
+  if (webChanges.pomoToggleRequested) {
+    uiState.pomoRunning = !uiState.pomoRunning;
+    lastPomoTick = now;
+    updateLeds(now);
+  }
+  if (webChanges.pomoResetRequested) {
+    uiState.pomoRunning = false;
+    uiState.pomoSecondsLeft = appCfg.pomoMinutes * 60;
+    updateLeds(now);
+  }
+  if (webChanges.alarmStopRequested) {
+    stopAlarm();
+  }
+  if (webChanges.speedtestRequested) {
+    speedtestSvc.start(uiState.wifiConnected);
   }
 
-  if (pomoRunning && millis() - lastPomoTick >= 1000) {
-    lastPomoTick += 1000;
-    if (pomoSecondsLeft > 0) {
-      pomoSecondsLeft--;
-      if (currentPage == PAGE_POMODORO) updatePomodoroDynamic();
+  // 3. Controllo Wi-Fi non bloccante ogni 15s (solo in STA mode)
+  if (!uiState.apMode && (now - lastWifiCheck >= 15000UL)) {
+    lastWifiCheck = now;
+    const bool connected = (WiFi.status() == WL_CONNECTED);
+    uiState.wifiConnected = connected;
+    if (connected) {
+      updateIpString();
     } else {
-      pomoRunning = false;
-      beepAlarm();
-      pomoSecondsLeft = pomoMinutes * 60;
-      updateLighting();
-      if (currentPage == PAGE_POMODORO) updatePomodoroDynamic();
+      WiFi.reconnect();
     }
   }
 
+  // 4. Meteo Open-Meteo & Speedtest (task FreeRTOS Core 0, zero blocchi sul loop)
+  weatherSvc.update(now, uiState.wifiConnected, appCfg.weatherLat, appCfg.weatherLon);
+  uiState.weather = weatherSvc.getData();
+  uiState.speedtest = speedtestSvc.getData();
+
+  // 5. Luminosità schermo & LED
+  if (now - lastLdrRead >= 400UL) {
+    lastLdrRead = now;
+    updateBacklight();
+    if (appCfg.ledPreset != LED_PRESET_RAINBOW && !alarmRinging) {
+      updateLeds(now);
+    }
+  }
+  if ((appCfg.ledPreset == LED_PRESET_RAINBOW || alarmRinging) && (now - lastLedAnim >= 60UL)) {
+    lastLedAnim = now;
+    updateLeds(now);
+  }
+
+  // 6. Sensore DHT22 ogni 3s + buffer circolare 24h ogni 15 min
+  if (now - lastDhtRead >= 3000UL) {
+    lastDhtRead = now;
+    const float t = dht.readTemperature();
+    const float h = dht.readHumidity();
+    if (!isnan(t) && !isnan(h)) {
+      uiState.tempC = t;
+      uiState.humPct = h;
+      uiState.sensorValid = true;
+      if (!firstHistoryPushed) {
+        history24h.push(t, h);
+        uiState.historyCount = history24h.count;
+        firstHistoryPushed = true;
+        lastHistorySample = now;
+      }
+    }
+  }
+  if (uiState.sensorValid && (now - lastHistorySample >= 900000UL)) { // 15 min
+    lastHistorySample = now;
+    history24h.push(uiState.tempC, uiState.humPct);
+    uiState.historyCount = history24h.count;
+  }
+
+  // 7. Orologio, Sveglia e Modalità Notte ogni 250 ms
+  if (now - lastClockPoll >= 250UL) {
+    lastClockPoll = now;
+    pollClockAndAlarm(now);
+  }
+
+  // 8. Tick Pomodoro
+  if (uiState.pomoRunning && (now - lastPomoTick >= 1000UL)) {
+    lastPomoTick += 1000UL;
+    if (now - lastPomoTick >= 3000UL) {
+      lastPomoTick = now;
+    }
+    if (uiState.pomoSecondsLeft > 0) {
+      uiState.pomoSecondsLeft--;
+    } else {
+      uiState.pomoRunning = false;
+      beepPomoDone(now);
+      uiState.pomoSecondsLeft = appCfg.pomoMinutes * 60;
+      updateLeds(now);
+    }
+  }
+
+  // 9. Rendering grafico (full o delta senza flicker)
   if (needsFullRedraw) {
     needsFullRedraw = false;
-    if (currentPage == PAGE_CLOCK)    { drawClockStatic();    updateClockDynamic(); }
-    if (currentPage == PAGE_POMODORO) { drawPomodoroStatic(); updatePomodoroDynamic(); }
-    if (currentPage == PAGE_CLIMATE)  { drawClimateStatic();  updateClimateDynamic(); }
-  }
-
-  if (currentPage == PAGE_CLOCK) {
-    static unsigned long lastClockCheck = 0;
-    if (millis() - lastClockCheck >= 500) {
-      lastClockCheck = millis();
-      updateClockDynamic();
-    }
+    ui.renderFull(tft, uiState, history24h);
+    prevUiState = uiState;
+  } else {
+    ui.renderDelta(tft, prevUiState, uiState, history24h);
+    prevUiState = uiState;
   }
 }
