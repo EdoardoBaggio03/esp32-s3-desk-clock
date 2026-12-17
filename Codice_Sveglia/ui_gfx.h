@@ -79,6 +79,8 @@ public:
   void drawGraphIconAA(float cx, float cy, float size, uint16_t color);
   void drawGearIconAA(float cx, float cy, float size, uint16_t color);
   void drawGlobeIconAA(float cx, float cy, float size, uint16_t color);
+  void drawBreathIconAA(float cx, float cy, float size, uint16_t color);
+  void drawSpeedIconAA(float cx, float cy, float size, uint16_t color);
 
   // Rendering QR Code nitido centrato in un box
   void drawQrCode(const QrCode& qr, int16_t boxX, int16_t boxY, int16_t boxW, int16_t boxH,

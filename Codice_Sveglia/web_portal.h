@@ -8,6 +8,7 @@
 
 #include "config_manager.h"
 #include "speedtest_service.h"
+#include "stats_logger.h"
 #include "weather_service.h"
 
 struct PortalLiveStatus {
@@ -15,6 +16,9 @@ struct PortalLiveStatus {
   bool apMode;
   char ipStr[20];
   bool hasValidTime;
+  uint16_t fullYear;
+  uint8_t month1to12;
+  uint8_t mday;
   uint8_t hour;
   uint8_t minute;
   float tempC;
@@ -24,6 +28,7 @@ struct PortalLiveStatus {
   bool pomoRunning;
   bool alarmRinging;
   bool nightActive;
+  bool windDownActive;
   WeatherData weather;
   SpeedtestData speedtest;
 };
@@ -37,13 +42,14 @@ struct PortalChangeFlags {
   bool pomoToggleRequested;
   bool alarmStopRequested;
   bool speedtestRequested;
+  bool breathStartRequested;
 };
 
 class WebPortal {
 public:
   WebPortal();
 
-  void begin(AppConfig* cfg, ConfigManager* cfgMgr);
+  void begin(AppConfig* cfg, ConfigManager* cfgMgr, StatsLogger* statsMgr);
   void startStationMode();
   void startCaptivePortal();
 
@@ -58,6 +64,7 @@ private:
   DNSServer _dns;
   AppConfig* _cfg;
   ConfigManager* _cfgMgr;
+  StatsLogger* _statsMgr;
   PortalLiveStatus _live;
   PortalChangeFlags _flags;
   bool _apMode;
@@ -71,6 +78,10 @@ private:
   void handleApiStatus();
   void handleApiSettings();
   void handleApiAction();
+  void handleApiStats();
+  void handleApiStatsCsv();
+  void handleApiBackup();
+  void handleApiRestore();
   void handleUpdatePage();
   void handleUpdateDone();
   void handleUpdateUpload();

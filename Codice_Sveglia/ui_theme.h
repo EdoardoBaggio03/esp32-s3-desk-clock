@@ -14,15 +14,17 @@ enum Page : uint8_t {
   PAGE_COUNT = 4
 };
 
+// Mappatura 1:1 con le 8 voci consumer del Menu 2x2 (menuCursor + 1)
 enum SubPage : uint8_t {
   SUB_NONE = 0,
-  SUB_LED = 1,
-  SUB_ALARM = 2,
-  SUB_WEATHER = 3,
-  SUB_GRAPH = 4,
-  SUB_SETTINGS = 5,
-  SUB_WEBINFO = 6,
-  SUB_SPEEDTEST = 7
+  SUB_LED = 1,        // Menu 0 (Pag 1/2) - Luci LED (14 WS2812B)
+  SUB_ALARM = 2,      // Menu 1 (Pag 1/2) - Sveglia Alba
+  SUB_WEATHER = 3,    // Menu 2 (Pag 1/2) - Meteo Open-Meteo
+  SUB_GRAPH = 4,      // Menu 3 (Pag 1/2) - Grafico Clima 24h
+  SUB_BREATH = 5,     // Menu 4 (Pag 2/2) - Box Breathing 4-4-4-4
+  SUB_SPEEDTEST = 6,  // Menu 5 (Pag 2/2) - Speedtest Rete
+  SUB_SETTINGS = 7,   // Menu 6 (Pag 2/2) - Opzioni Rapide
+  SUB_WEBINFO = 8     // Menu 7 (Pag 2/2) - WebApp & QR
 };
 
 struct History24h {
@@ -94,7 +96,7 @@ struct UiState {
   // Navigazione
   Page page;
   SubPage subPage;
-  uint8_t menuCursor;     // 0..5 nella griglia 3x2
+  uint8_t menuCursor;     // 0..7 nel Menu 2x2 su 2 pagine (0..3 pag 1, 4..7 pag 2)
   uint8_t subCursor;      // cursore interno alla pagina secondaria
   bool subEditing;        // true quando la rotazione modifica il valore del campo attivo
 
@@ -123,9 +125,16 @@ struct UiState {
   bool pomoRunning;
   bool pomoEditMode;
 
-  // Sveglia
+  // Sveglia & Routine serale
   bool alarmRinging;
   bool nightActive;
+  bool windDownActive;
+
+  // Box Breathing (4-4-4-4)
+  bool breathRunning;
+  uint8_t breathPhase;    // 0=INSPIRA, 1=TRATTIENI, 2=ESPIRA, 3=TRATTIENI
+  uint8_t breathSecLeft;  // 4..1
+  uint8_t breathStep;     // 0..100 fattore espansione cerchio
 
   // Meteo Open-Meteo & Speedtest
   WeatherData weather;

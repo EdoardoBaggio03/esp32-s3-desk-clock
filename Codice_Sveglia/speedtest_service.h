@@ -30,7 +30,8 @@ public:
   SpeedtestData getData() const;
 
 private:
-  static constexpr uint32_t TASK_STACK_BYTES = 12288; // 12 KB su Core 0 (TLS)
+  // 16 KB stack per evitare qualsiasi stack overflow durante handshake TLS su ESP-IDF 5.x
+  static constexpr uint32_t TASK_STACK_BYTES = 16384;
   static constexpr uint32_t TEST_BYTES       = 524288; // 512 KB
 
   mutable portMUX_TYPE _mux;

@@ -121,22 +121,26 @@ void WeatherService::fetchTaskEntry(void* param) {
 static int performGetPayload(const char* url, bool useTls, String& outPayload) {
   HTTPClient http;
   http.useHTTP10(true); // Disabilita chunked encoding e gzip per parsing JSON diretto
-  http.setConnectTimeout(8000);
-  http.setTimeout(8000);
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  http.setConnectTimeout(7000);
+  http.setTimeout(7000);
 
   int code = -1;
   if (useTls) {
-    WiFiClientSecure tlsClient;
-    tlsClient.setInsecure();
-    if (http.begin(tlsClient, url)) {
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    WiFiClientSecure* tlsClient = new WiFiClientSecure();
+    if (!tlsClient) return -1;
+    tlsClient->setInsecure();
+    if (http.begin(*tlsClient, url)) {
       code = http.GET();
       if (code == HTTP_CODE_OK) {
         outPayload = http.getString();
       }
       http.end();
     }
+    delete tlsClient;
   } else {
+    // Non seguire redirect HTTP->HTTPS su un WiFiClient non-TLS!
+    http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
     WiFiClient plainClient;
     if (http.begin(plainClient, url)) {
       code = http.GET();

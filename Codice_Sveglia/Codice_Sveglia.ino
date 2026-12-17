@@ -1,5 +1,6 @@
 #include <WiFi.h>
 #include <time.h>
+#include <math.h>
 #include <SPI.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7789.h>
@@ -8,19 +9,24 @@
 
 #include "config_manager.h"
 #include "speedtest_service.h"
+#include "stats_logger.h"
 #include "weather_service.h"
+#include "webhook_service.h"
 #include "web_portal.h"
 #include "ui_theme.h"
 #include "ui_screens.h"
 
+struct ToneStep;
+
 // ==========================================
-// 1. CONFIGURAZIONE FUSO ORARIO & SENSORE LUCE
+// 1. CONFIGURAZIONE FUSO ORARIO & SENSORI
 // ==========================================
-// Fuso orario Italia (CET/CEST automatico)
 static const char* const TZ_INFO = "CET-1CEST,M3.5.0,M10.5.0/3";
 
 // Se coprendo l'LDR lo schermo si schiarisce invece di scurirsi, metti 'true'
-#define LDR_INVERT false
+#define LDR_INVERT   false
+// Il modulo TTP223 standard ha uscita attiva HIGH al tocco (metti false se invertito)
+#define TOUCH_ACTIVE HIGH
 
 // ==========================================
 // 2. PINOUT DEFINITIVO ESP32-S3 (NON MODIFICARE)
@@ -38,12 +44,14 @@ static const char* const TZ_INFO = "CET-1CEST,M3.5.0,M10.5.0/3";
 #define ENC_SW     17
 
 #define LDR_PIN    3   // ADC1_CH2
+#define TOUCH_PIN  4   // Sensore capacitivo superiore TTP223
 #define DHT_PIN    5
 #define DHT_TYPE   DHT22
 #define LED_PIN    7   // WS2812B DIN (con resistenza 330 Ohm)
 #define BUZZER_PIN 21  // Buzzer passivo
 
-#define NUM_LEDS   6
+// Striscia perimetrale da 14 LED WS2812B totali
+#define NUM_LEDS   14
 
 // ==========================================
 // 3. OGGETTI HARDWARE & SERVIZI
@@ -54,6 +62,8 @@ Adafruit_NeoPixel strip(NUM_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
 
 ConfigManager configMgr;
 AppConfig appCfg;
+StatsLogger statsLogger;
+WebhookService webhookSvc;
 WeatherService weatherSvc;
 SpeedtestService speedtestSvc;
 WebPortal webPortal;
@@ -67,7 +77,7 @@ UiState uiState;
 UiState prevUiState;
 bool needsFullRedraw = true;
 
-// Temporizzazioni non bloccanti (tutte unsigned long per rollover sicuro)
+// Temporizzazioni non bloccanti (unsigned long per rollover sicuro a 49.7 giorni)
 unsigned long lastDhtRead = 0;
 unsigned long lastLdrRead = 0;
 unsigned long lastLedAnim = 0;
@@ -75,7 +85,16 @@ unsigned long lastClockPoll = 0;
 unsigned long lastPomoTick = 0;
 unsigned long lastWifiCheck = 0;
 unsigned long lastHistorySample = 0;
+unsigned long lastBreathAnim = 0;
 bool firstHistoryPushed = false;
+
+uint16_t currentFullYear = 2026;
+float windDownProgress = 0.0f;
+uint8_t lastNonOffLedPreset = LED_PRESET_WARM_BRAUN;
+
+// Stato animazione Box Breathing (4-4-4-4 = 4000 ms per fase)
+unsigned long breathPhaseStartMs = 0;
+unsigned long breathPausedElapsedMs = 0;
 
 int smoothLdr = 2000;
 uint16_t rainbowHue = 0;
@@ -94,6 +113,12 @@ bool longPressHandled = false;
 unsigned long btnDownTime = 0;
 int clickCount = 0;
 unsigned long lastReleaseTime = 0;
+
+// Sensore Touch TTP223 su GPIO 4 (Tocco breve = Tema, Tocco lungo = Lampada LED, Sveglia = Stop)
+bool touchPressed = false;
+bool touchLongHandled = false;
+bool touchDismissedAlarm = false;
+unsigned long touchDownTime = 0;
 
 // ==========================================
 // 5. AUDIO NON BLOCCANTE (BUZZER)
@@ -153,14 +178,17 @@ void updateBuzzer(unsigned long now) {
   }
 }
 
-inline void beepClick(unsigned long now)   { startToneSeq(TONE_CLICK, 1, now, false); }
-inline void beepConfirm(unsigned long now) { startToneSeq(TONE_CONFIRM, 2, now, false); }
-inline void beepPomoDone(unsigned long now){ startToneSeq(TONE_POMO, 3, now, false); }
+inline void beepClick(unsigned long now)    { startToneSeq(TONE_CLICK, 1, now, false); }
+inline void beepConfirm(unsigned long now)  { startToneSeq(TONE_CONFIRM, 2, now, false); }
+inline void beepPomoDone(unsigned long now) { startToneSeq(TONE_POMO, 3, now, false); }
 
 // ==========================================
 // 6. SINCRONIZZAZIONE STATO UI <-> CONFIG
 // ==========================================
 void syncUiFromConfig() {
+  if (appCfg.ledPreset != LED_PRESET_OFF && appCfg.ledPreset < LED_PRESET_COUNT) {
+    lastNonOffLedPreset = appCfg.ledPreset;
+  }
   uiState.darkMode       = appCfg.darkMode;
   uiState.buzzerEnabled  = appCfg.buzzerEnabled;
   uiState.autoBrightness = appCfg.autoBrightness;
@@ -183,9 +211,25 @@ void updateIpString() {
   snprintf(uiState.ipStr, sizeof(uiState.ipStr), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
 }
 
+void fireWebhookIfEnabled(bool flagEnabled, const char* eventName, int valInt) {
+  if (flagEnabled && appCfg.webhookUrl[0] != '\0') {
+    webhookSvc.trigger(appCfg.webhookUrl, eventName, valInt,
+                       uiState.sensorValid, uiState.tempC, uiState.humPct);
+  }
+}
+
 // ==========================================
-// 7. BACKLIGHT & LED WS2812B (PRESET + ALBA + NOTTE)
+// 7. BACKLIGHT & 14 LED WS2812B (PRESET + WIND-DOWN + BREATH + ALBA)
 // ==========================================
+void flushAllPhysicalLedsOnBoot() {
+  // Invia un reset completo a 24 pixel all'avvio per spegnere eventuali LED residui sulla striscia
+  Adafruit_NeoPixel cleaner(24, LED_PIN, NEO_GRB + NEO_KHZ800);
+  cleaner.begin();
+  cleaner.clear();
+  cleaner.show();
+  delay(5);
+}
+
 void updateBacklight() {
   int raw = analogRead(LDR_PIN);
   if (LDR_INVERT) raw = 4095 - raw;
@@ -204,8 +248,26 @@ void updateBacklight() {
   analogWrite(TFT_LED, tftBri);
 }
 
+void getBasePresetRgb(uint8_t& r, uint8_t& g, uint8_t& b) {
+  if (uiState.pomoRunning && appCfg.ledPreset == LED_PRESET_WARM_BRAUN) {
+    r = 255; g = 95; b = 15;
+    return;
+  }
+  switch (appCfg.ledPreset) {
+    case LED_PRESET_WARM_BRAUN:   r = 255; g = 175; b = 80;  break;
+    case LED_PRESET_FOCUS_ORANGE: r = 255; g = 95;  b = 15;  break;
+    case LED_PRESET_RELAX_BLUE:   r = 50;  g = 140; b = 255; break;
+    case LED_PRESET_CUSTOM_WEB:
+      r = appCfg.ledCustomR; g = appCfg.ledCustomG; b = appCfg.ledCustomB;
+      break;
+    default:
+      r = 255; g = 175; b = 80;
+      break;
+  }
+}
+
 void updateLeds(unsigned long now) {
-  // Effetto alba graduale durante la sveglia (60 secondi)
+  // 1. Priorità massima: Effetto alba graduale durante la sveglia (60s)
   if (alarmRinging) {
     const unsigned long elapsed = now - alarmStartMs;
     float prog = (float)elapsed / 60000.0f;
@@ -223,7 +285,21 @@ void updateLeds(unsigned long now) {
     return;
   }
 
-  // Modalità Notte o preset Spento -> LED spenti
+  // 2. Sincronizzazione respiro caldo durante vista Box Breathing (4-4-4-4)
+  if (uiState.subPage == SUB_BREATH && uiState.breathRunning) {
+    const float norm = (float)uiState.breathStep / 100.0f;
+    const uint8_t bri = (uint8_t)(16.0f + norm * 145.0f);
+    const uint8_t r = 255;
+    const uint8_t g = (uint8_t)(75.0f + norm * 95.0f);
+    const uint8_t b = (uint8_t)(15.0f + norm * 45.0f);
+    strip.setBrightness(bri);
+    const uint32_t col = strip.Color(r, g, b);
+    for (int i = 0; i < NUM_LEDS; i++) strip.setPixelColor(i, col);
+    strip.show();
+    return;
+  }
+
+  // 3. Modalità Notte o preset Spento -> tutti i 14 LED spenti
   if (uiState.nightActive || appCfg.ledPreset == LED_PRESET_OFF) {
     strip.setBrightness(0);
     strip.clear();
@@ -241,34 +317,100 @@ void updateLeds(unsigned long now) {
   if (appCfg.darkMode && bri > 90) {
     bri = 90;
   }
+
+  // 4. Wind-Down Mode (30 min prima della Modalità Notte)
+  if (windDownProgress > 0.0f) {
+    uint8_t baseR, baseG, baseB;
+    getBasePresetRgb(baseR, baseG, baseB);
+    const float p = windDownProgress;
+    const uint8_t r = (uint8_t)((float)baseR + (255.0f - (float)baseR) * p);
+    const uint8_t g = (uint8_t)((float)baseG + (60.0f  - (float)baseG) * p);
+    const uint8_t b = (uint8_t)((float)baseB + (10.0f  - (float)baseB) * p);
+
+    uint8_t wdBri = (uint8_t)((float)bri * (1.0f - p));
+    if (wdBri < 2 && p < 0.98f) wdBri = 2;
+
+    strip.setBrightness(wdBri);
+    const uint32_t col = strip.Color(r, g, b);
+    for (int i = 0; i < NUM_LEDS; i++) strip.setPixelColor(i, col);
+    strip.show();
+    return;
+  }
+
+  // 5. Funzionamento ordinario dei preset su tutti i 14 LED
   strip.setBrightness(bri);
 
   if (appCfg.ledPreset == LED_PRESET_RAINBOW) {
     rainbowHue += 384;
     for (int i = 0; i < NUM_LEDS; i++) {
-      const uint16_t h = rainbowHue + (uint16_t)(i * (65536 / NUM_LEDS));
+      const uint16_t h = rainbowHue + (uint16_t)((uint32_t)i * 65536UL / NUM_LEDS);
       strip.setPixelColor(i, strip.gamma32(strip.ColorHSV(h, 230, 255)));
     }
   } else {
-    uint32_t col;
-    if (uiState.pomoRunning && appCfg.ledPreset == LED_PRESET_WARM_BRAUN) {
-      col = strip.Color(255, 95, 15);
-    } else {
-      switch (appCfg.ledPreset) {
-        case LED_PRESET_WARM_BRAUN:   col = strip.Color(255, 175, 80); break;
-        case LED_PRESET_FOCUS_ORANGE: col = strip.Color(255, 95, 15);  break;
-        case LED_PRESET_RELAX_BLUE:   col = strip.Color(50, 140, 255); break;
-        case LED_PRESET_CUSTOM_WEB:   col = strip.Color(appCfg.ledCustomR, appCfg.ledCustomG, appCfg.ledCustomB); break;
-        default:                      col = strip.Color(255, 175, 80); break;
-      }
-    }
+    uint8_t r, g, b;
+    getBasePresetRgb(r, g, b);
+    const uint32_t col = strip.Color(r, g, b);
     for (int i = 0; i < NUM_LEDS; i++) strip.setPixelColor(i, col);
   }
   strip.show();
 }
 
 // ==========================================
-// 8. ORA, SVEGLIA E MODALITÀ NOTTE
+// 8. BOX BREATHING (4-4-4-4)
+// ==========================================
+void startBoxBreathing(unsigned long now) {
+  uiState.subPage = SUB_BREATH;
+  uiState.subCursor = 0;
+  uiState.subEditing = false;
+  uiState.breathRunning = true;
+  uiState.breathPhase = 0;
+  uiState.breathSecLeft = 4;
+  uiState.breathStep = 0;
+  breathPhaseStartMs = now;
+  breathPausedElapsedMs = 0;
+  updateLeds(now);
+}
+
+void toggleBoxBreathingPause(unsigned long now) {
+  if (uiState.breathRunning) {
+    breathPausedElapsedMs = now - breathPhaseStartMs;
+    if (breathPausedElapsedMs >= 4000UL) breathPausedElapsedMs = 0;
+    uiState.breathRunning = false;
+  } else {
+    breathPhaseStartMs = now - breathPausedElapsedMs;
+    uiState.breathRunning = true;
+  }
+  updateLeds(now);
+}
+
+void updateBoxBreathing(unsigned long now) {
+  if (uiState.subPage != SUB_BREATH || !uiState.breathRunning) return;
+
+  unsigned long elapsed = now - breathPhaseStartMs;
+  while (elapsed >= 4000UL) {
+    breathPhaseStartMs += 4000UL;
+    elapsed = now - breathPhaseStartMs;
+    uiState.breathPhase = (uint8_t)((uiState.breathPhase + 1) & 3);
+  }
+
+  const float t = (float)elapsed / 4000.0f;
+  const float ease = 0.5f - 0.5f * cosf(3.14159265f * t);
+
+  switch (uiState.breathPhase) {
+    case 0: uiState.breathStep = (uint8_t)(ease * 100.0f + 0.5f); break;
+    case 1: uiState.breathStep = 100; break;
+    case 2: uiState.breathStep = (uint8_t)((1.0f - ease) * 100.0f + 0.5f); break;
+    default: uiState.breathStep = 0; break;
+  }
+
+  uint8_t secLeft = (uint8_t)(4UL - (elapsed / 1000UL));
+  if (secLeft < 1) secLeft = 1;
+  if (secLeft > 4) secLeft = 4;
+  uiState.breathSecLeft = secLeft;
+}
+
+// ==========================================
+// 9. ORA, SVEGLIA, NOTTE E WIND-DOWN
 // ==========================================
 void stopAlarm() {
   if (!alarmRinging) return;
@@ -281,6 +423,7 @@ void pollClockAndAlarm(unsigned long now) {
   struct tm timeinfo;
   if (getLocalTime(&timeinfo, 0)) {
     uiState.hasValidTime = true;
+    currentFullYear = (uint16_t)(timeinfo.tm_year + 1900);
     uiState.hour   = (uint8_t)timeinfo.tm_hour;
     uiState.minute = (uint8_t)timeinfo.tm_min;
     uiState.second = (uint8_t)timeinfo.tm_sec;
@@ -289,8 +432,10 @@ void pollClockAndAlarm(unsigned long now) {
     uiState.mon    = (uint8_t)timeinfo.tm_mon;
 
     uiState.nightActive = ConfigManager::isInNightWindow(appCfg, uiState.hour);
+    windDownProgress = ConfigManager::calcWindDownProgress(
+        appCfg, true, uiState.hour, uiState.minute, uiState.second);
+    uiState.windDownActive = (windDownProgress > 0.0f);
 
-    // Controllo trigger sveglia (1 volta per minuto esatto)
     const int minOfDay = (int)uiState.hour * 60 + (int)uiState.minute;
     if (appCfg.alarmEnabled && !alarmRinging &&
         uiState.hour == appCfg.alarmHour && uiState.minute == appCfg.alarmMinute &&
@@ -301,14 +446,17 @@ void pollClockAndAlarm(unsigned long now) {
       alarmStartMs = now;
       lastAlarmMelodyMs = now;
       startToneSeq(TONE_WAKEUP, 4, now, true);
+      fireWebhookIfEnabled(appCfg.whAlarmStart, "alarm_start",
+                           (int)uiState.hour * 100 + (int)uiState.minute);
     }
   } else {
     uiState.hasValidTime = false;
     uiState.second = (uint8_t)((now / 1000UL) % 60UL);
     uiState.nightActive = false;
+    windDownProgress = 0.0f;
+    uiState.windDownActive = false;
   }
 
-  // Ripete melodia ogni 2.4s finché non viene spenta (timeout sicurezza 5 min)
   if (alarmRinging) {
     if (now - alarmStartMs >= 300000UL) {
       stopAlarm();
@@ -320,13 +468,15 @@ void pollClockAndAlarm(unsigned long now) {
 }
 
 // ==========================================
-// 9. INPUT ENCODER (NAVIGAZIONE 4 PAGINE + MENU 3x2 + 6 SUB)
+// 10. INPUT ENCODER + SENSORE TOUCH TTP223 (GPIO 4)
 // ==========================================
 void exitSubPage(unsigned long now) {
+  uiState.breathRunning = false;
   uiState.subPage = SUB_NONE;
   uiState.subEditing = false;
   uiState.subCursor = 0;
   uiState.page = PAGE_MENU;
+  updateLeds(now);
   beepClick(now);
 }
 
@@ -373,15 +523,16 @@ void handleRotate(int dir, unsigned long now) {
         uiState.subCursor = (uint8_t)(((int)uiState.subCursor + dir + 2) % 2);
         break;
 
-      case SUB_SETTINGS:
-        uiState.subCursor = (uint8_t)(((int)uiState.subCursor + dir + 6) % 6);
-        break;
-
       case SUB_SPEEDTEST:
         uiState.subCursor = (uint8_t)(((int)uiState.subCursor + dir + 2) % 2);
         break;
 
+      case SUB_SETTINGS:
+        uiState.subCursor = (uint8_t)(((int)uiState.subCursor + dir + 5) % 5);
+        break;
+
       case SUB_GRAPH:
+      case SUB_BREATH:
       case SUB_WEBINFO:
       default:
         break;
@@ -398,10 +549,10 @@ void handleRotate(int dir, unsigned long now) {
     return;
   }
 
-  // --- C) MENU 3x2: SCORRE LE 6 ICONE E POI PASSA ALLA PAGINA PRINCIPALE ADIACENTE ---
+  // --- C) MENU 2x2 SU 2 PAGINE (8 VOCI: 0..7) CON USCITA FLUIDA ---
   if (uiState.page == PAGE_MENU) {
     const int nextCursor = (int)uiState.menuCursor + dir;
-    if (nextCursor > 5) {
+    if (nextCursor > 7) {
       uiState.menuCursor = 0;
       uiState.page = PAGE_CLOCK;
     } else if (nextCursor < 0) {
@@ -418,7 +569,7 @@ void handleRotate(int dir, unsigned long now) {
   const int nextPage = ((int)uiState.page + dir + (int)PAGE_COUNT) % (int)PAGE_COUNT;
   uiState.page = (Page)nextPage;
   if (uiState.page == PAGE_MENU) {
-    uiState.menuCursor = (dir > 0) ? 0 : 5;
+    uiState.menuCursor = (dir > 0) ? 0 : 7;
   }
 }
 
@@ -465,6 +616,20 @@ void handleSingleClick(unsigned long now) {
         }
         break;
 
+      case SUB_BREATH:
+        toggleBoxBreathingPause(now);
+        beepClick(now);
+        break;
+
+      case SUB_SPEEDTEST:
+        if (uiState.subCursor == 0) {
+          speedtestSvc.start(uiState.wifiConnected);
+          beepConfirm(now);
+        } else {
+          exitSubPage(now);
+        }
+        break;
+
       case SUB_GRAPH:
       case SUB_WEBINFO:
         exitSubPage(now);
@@ -487,13 +652,6 @@ void handleSingleClick(unsigned long now) {
             needsFullRedraw = true;
             break;
           case 4:
-            uiState.subPage = SUB_SPEEDTEST;
-            uiState.subCursor = 0;
-            uiState.subEditing = false;
-            speedtestSvc.start(uiState.wifiConnected);
-            beepConfirm(now);
-            return;
-          case 5:
           default:
             exitSubPage(now);
             return;
@@ -503,17 +661,6 @@ void handleSingleClick(unsigned long now) {
         updateBacklight();
         updateLeds(now);
         beepConfirm(now);
-        break;
-
-      case SUB_SPEEDTEST:
-        if (uiState.subCursor == 0) {
-          speedtestSvc.start(uiState.wifiConnected);
-          beepConfirm(now);
-        } else {
-          uiState.subPage = SUB_SETTINGS;
-          uiState.subCursor = 4;
-          beepClick(now);
-        }
         break;
 
       default:
@@ -534,11 +681,24 @@ void handleSingleClick(unsigned long now) {
       lastPomoTick = now;
       beepConfirm(now);
       updateLeds(now);
+      if (uiState.pomoRunning) {
+        fireWebhookIfEnabled(appCfg.whPomoStart, "pomo_start", appCfg.pomoMinutes);
+      }
     }
   } else if (uiState.page == PAGE_MENU) {
-    uiState.subPage = (SubPage)(uiState.menuCursor + 1);
-    uiState.subCursor = 0;
-    uiState.subEditing = false;
+    const SubPage target = (SubPage)(uiState.menuCursor + 1);
+    if (target == SUB_BREATH) {
+      startBoxBreathing(now);
+    } else if (target == SUB_SPEEDTEST) {
+      uiState.subPage = SUB_SPEEDTEST;
+      uiState.subCursor = 0;
+      uiState.subEditing = false;
+      speedtestSvc.start(uiState.wifiConnected);
+    } else {
+      uiState.subPage = target;
+      uiState.subCursor = 0;
+      uiState.subEditing = false;
+    }
     beepConfirm(now);
   } else {
     beepClick(now);
@@ -573,7 +733,6 @@ void handleLongPress(unsigned long now) {
     }
     exitSubPage(now);
   } else {
-    // Su schermate principali: cambia tema Chiaro/Scuro
     appCfg.darkMode = !appCfg.darkMode;
     syncUiFromConfig();
     configMgr.save(appCfg);
@@ -582,8 +741,56 @@ void handleLongPress(unsigned long now) {
   }
 }
 
+void handleTouchSensor(unsigned long now) {
+  const bool touched = (digitalRead(TOUCH_PIN) == TOUCH_ACTIVE);
+
+  if (touched && !touchPressed) {
+    touchPressed = true;
+    touchLongHandled = false;
+    touchDismissedAlarm = false;
+    touchDownTime = now;
+
+    // Se la sveglia sta suonando, un semplice tocco sul tetto la spegne subito!
+    if (alarmRinging) {
+      stopAlarm();
+      updateLeds(now);
+      touchDismissedAlarm = true;
+    }
+  } else if (touched && touchPressed && !touchLongHandled && !touchDismissedAlarm) {
+    // Tocco prolungato (0.7s) sul tetto -> Accende / Spegne al volo la luce LED inferiore
+    if (now - touchDownTime >= 700UL) {
+      touchLongHandled = true;
+      if (appCfg.ledPreset == LED_PRESET_OFF) {
+        appCfg.ledPreset = (lastNonOffLedPreset != LED_PRESET_OFF)
+                               ? lastNonOffLedPreset
+                               : LED_PRESET_WARM_BRAUN;
+      } else {
+        lastNonOffLedPreset = appCfg.ledPreset;
+        appCfg.ledPreset = LED_PRESET_OFF;
+      }
+      syncUiFromConfig();
+      configMgr.save(appCfg);
+      updateLeds(now);
+      beepConfirm(now);
+    }
+  } else if (!touched && touchPressed) {
+    touchPressed = false;
+    // Tocco breve (45..700 ms) sul tetto -> Cambia istantaneamente Tema Chiaro / Scuro
+    if (!touchLongHandled && !touchDismissedAlarm && (now - touchDownTime >= 45UL)) {
+      appCfg.darkMode = !appCfg.darkMode;
+      syncUiFromConfig();
+      configMgr.save(appCfg);
+      updateLeds(now);
+      beepConfirm(now);
+    }
+  }
+}
+
 void handleInputs(unsigned long now) {
-  // 1. Rotazione encoder (con debounce 3 ms per KY-040)
+  // 1. Sensore Touch capacitivo superiore TTP223 (GPIO 4)
+  handleTouchSensor(now);
+
+  // 2. Rotazione encoder (con debounce 3 ms per KY-040)
   const int clkState = digitalRead(ENC_CLK);
   if (clkState != lastEncClk && clkState == LOW) {
     if (now - lastEncMs >= 3UL) {
@@ -594,7 +801,7 @@ void handleInputs(unsigned long now) {
   }
   lastEncClk = clkState;
 
-  // 2. Pulsante encoder (Click, Doppio Click, Long Press 0.8s)
+  // 3. Pulsante encoder (Click, Doppio Click, Long Press 0.8s)
   const bool swDown = (digitalRead(ENC_SW) == LOW);
 
   if (swDown && !btnPressed) {
@@ -626,7 +833,7 @@ void handleInputs(unsigned long now) {
 }
 
 // ==========================================
-// 10. SETUP & LOOP
+// 11. SETUP & LOOP
 // ==========================================
 void setup() {
   Serial.begin(115200);
@@ -635,6 +842,9 @@ void setup() {
   memset(&history24h, 0, sizeof(history24h));
 
   configMgr.load(appCfg);
+  statsLogger.begin();
+  webhookSvc.begin();
+
   syncUiFromConfig();
   uiState.page = PAGE_CLOCK;
   uiState.subPage = SUB_NONE;
@@ -648,11 +858,16 @@ void setup() {
   pinMode(ENC_CLK, INPUT_PULLUP);
   pinMode(ENC_DT, INPUT_PULLUP);
   pinMode(ENC_SW, INPUT_PULLUP);
+  pinMode(TOUCH_PIN, INPUT);
   pinMode(BUZZER_PIN, OUTPUT);
   pinMode(LDR_PIN, INPUT);
 
   dht.begin();
+
+  // Spegne eventuali LED oltre il 6° rimasti accesi e inizializza tutti i 14 LED
+  flushAllPhysicalLedsOnBoot();
   strip.begin();
+  strip.clear();
   strip.show();
 
   SPI.begin(TFT_SCK, TFT_MISO, TFT_MOSI, TFT_CS);
@@ -667,9 +882,8 @@ void setup() {
 
   ui.drawSplash(tft, appCfg.darkMode, "Connessione Wi-Fi...");
 
-  webPortal.begin(&appCfg, &configMgr);
+  webPortal.begin(&appCfg, &configMgr, &statsLogger);
 
-  // Tentativo connessione Wi-Fi salvato (timeout 10s -> fallback Captive Portal)
   WiFi.mode(WIFI_STA);
   WiFi.begin(appCfg.wifiSsid, appCfg.wifiPass);
   const unsigned long t0 = millis();
@@ -692,7 +906,9 @@ void setup() {
   }
   updateIpString();
 
-  // Prima lettura DHT22
+  const unsigned long now = millis();
+  pollClockAndAlarm(now);
+
   const float initT = dht.readTemperature();
   const float initH = dht.readHumidity();
   if (!isnan(initT) && !isnan(initH)) {
@@ -702,11 +918,10 @@ void setup() {
     history24h.push(initT, initH);
     uiState.historyCount = history24h.count;
     firstHistoryPushed = true;
+    statsLogger.onClimateSample(initT, initH, uiState.hasValidTime, time(nullptr), uiState.hour);
   }
 
-  const unsigned long now = millis();
   lastHistorySample = now;
-  pollClockAndAlarm(now);
   updateBacklight();
   updateLeds(now);
   beepConfirm(now);
@@ -718,16 +933,26 @@ void setup() {
 void loop() {
   const unsigned long now = millis();
 
-  // 1. Input encoder & audio non bloccante
+  // 1. Input touch TTP223 + encoder KY-040 & audio non bloccante
   handleInputs(now);
   updateBuzzer(now);
 
-  // 2. WebServer + DNS Captive Portal (non bloccante)
+  // 2. Animazione Box Breathing 4-4-4-4 (~25 FPS quando la vista è attiva)
+  if (uiState.subPage == SUB_BREATH && uiState.breathRunning && (now - lastBreathAnim >= 40UL)) {
+    lastBreathAnim = now;
+    updateBoxBreathing(now);
+    updateLeds(now);
+  }
+
+  // 3. WebServer + DNS Captive Portal (non bloccante)
   PortalLiveStatus live;
   live.wifiConnected   = uiState.wifiConnected;
   live.apMode          = uiState.apMode;
   strncpy(live.ipStr, uiState.ipStr, sizeof(live.ipStr));
   live.hasValidTime    = uiState.hasValidTime;
+  live.fullYear        = currentFullYear;
+  live.month1to12      = (uint8_t)(uiState.mon + 1);
+  live.mday            = uiState.mday;
   live.hour            = uiState.hour;
   live.minute          = uiState.minute;
   live.tempC           = uiState.tempC;
@@ -737,6 +962,7 @@ void loop() {
   live.pomoRunning     = uiState.pomoRunning;
   live.alarmRinging    = alarmRinging;
   live.nightActive     = uiState.nightActive;
+  live.windDownActive  = uiState.windDownActive;
   live.weather         = uiState.weather;
   live.speedtest       = uiState.speedtest;
 
@@ -749,6 +975,7 @@ void loop() {
       tft.setRotation(appCfg.tftRotation);
       needsFullRedraw = true;
     }
+    pollClockAndAlarm(now);
     updateBacklight();
     updateLeds(now);
   }
@@ -759,6 +986,9 @@ void loop() {
     uiState.pomoRunning = !uiState.pomoRunning;
     lastPomoTick = now;
     updateLeds(now);
+    if (uiState.pomoRunning) {
+      fireWebhookIfEnabled(appCfg.whPomoStart, "pomo_start", appCfg.pomoMinutes);
+    }
   }
   if (webChanges.pomoResetRequested) {
     uiState.pomoRunning = false;
@@ -767,12 +997,16 @@ void loop() {
   }
   if (webChanges.alarmStopRequested) {
     stopAlarm();
+    updateLeds(now);
   }
   if (webChanges.speedtestRequested) {
     speedtestSvc.start(uiState.wifiConnected);
   }
+  if (webChanges.breathStartRequested) {
+    startBoxBreathing(now);
+  }
 
-  // 3. Controllo Wi-Fi non bloccante ogni 15s (solo in STA mode)
+  // 4. Controllo Wi-Fi non bloccante ogni 15s (solo in STA mode)
   if (!uiState.apMode && (now - lastWifiCheck >= 15000UL)) {
     lastWifiCheck = now;
     const bool connected = (WiFi.status() == WL_CONNECTED);
@@ -784,25 +1018,28 @@ void loop() {
     }
   }
 
-  // 4. Meteo Open-Meteo & Speedtest (task FreeRTOS Core 0, zero blocchi sul loop)
+  // 5. Meteo Open-Meteo & Speedtest (task asincroni, zero blocchi sul loop)
   weatherSvc.update(now, uiState.wifiConnected, appCfg.weatherLat, appCfg.weatherLon);
   uiState.weather = weatherSvc.getData();
   uiState.speedtest = speedtestSvc.getData();
 
-  // 5. Luminosità schermo & LED
+  // 6. Luminosità schermo & 14 LED
   if (now - lastLdrRead >= 400UL) {
     lastLdrRead = now;
     updateBacklight();
-    if (appCfg.ledPreset != LED_PRESET_RAINBOW && !alarmRinging) {
+    if (appCfg.ledPreset != LED_PRESET_RAINBOW && !alarmRinging &&
+        !(uiState.subPage == SUB_BREATH && uiState.breathRunning)) {
       updateLeds(now);
     }
   }
-  if ((appCfg.ledPreset == LED_PRESET_RAINBOW || alarmRinging) && (now - lastLedAnim >= 60UL)) {
+  if ((appCfg.ledPreset == LED_PRESET_RAINBOW || alarmRinging) &&
+      !(uiState.subPage == SUB_BREATH && uiState.breathRunning) &&
+      (now - lastLedAnim >= 60UL)) {
     lastLedAnim = now;
     updateLeds(now);
   }
 
-  // 6. Sensore DHT22 ogni 3s + buffer circolare 24h ogni 15 min
+  // 7. Sensore DHT22 ogni 3s + buffer 24h ogni 15m + logger LittleFS 7g (scrive 1 volta/ora)
   if (now - lastDhtRead >= 3000UL) {
     lastDhtRead = now;
     const float t = dht.readTemperature();
@@ -811,6 +1048,7 @@ void loop() {
       uiState.tempC = t;
       uiState.humPct = h;
       uiState.sensorValid = true;
+      statsLogger.onClimateSample(t, h, uiState.hasValidTime, time(nullptr), uiState.hour);
       if (!firstHistoryPushed) {
         history24h.push(t, h);
         uiState.historyCount = history24h.count;
@@ -819,19 +1057,19 @@ void loop() {
       }
     }
   }
-  if (uiState.sensorValid && (now - lastHistorySample >= 900000UL)) { // 15 min
+  if (uiState.sensorValid && (now - lastHistorySample >= 900000UL)) {
     lastHistorySample = now;
     history24h.push(uiState.tempC, uiState.humPct);
     uiState.historyCount = history24h.count;
   }
 
-  // 7. Orologio, Sveglia e Modalità Notte ogni 250 ms
+  // 8. Orologio, Sveglia, Notte e Wind-Down ogni 250 ms
   if (now - lastClockPoll >= 250UL) {
     lastClockPoll = now;
     pollClockAndAlarm(now);
   }
 
-  // 8. Tick Pomodoro
+  // 9. Tick Pomodoro
   if (uiState.pomoRunning && (now - lastPomoTick >= 1000UL)) {
     lastPomoTick += 1000UL;
     if (now - lastPomoTick >= 3000UL) {
@@ -842,12 +1080,15 @@ void loop() {
     } else {
       uiState.pomoRunning = false;
       beepPomoDone(now);
+      statsLogger.recordPomodoro(uiState.hasValidTime, currentFullYear,
+                                 (uint8_t)(uiState.mon + 1), uiState.mday, appCfg.pomoMinutes);
+      fireWebhookIfEnabled(appCfg.whPomoEnd, "pomo_end", appCfg.pomoMinutes);
       uiState.pomoSecondsLeft = appCfg.pomoMinutes * 60;
       updateLeds(now);
     }
   }
 
-  // 9. Rendering grafico (full o delta senza flicker)
+  // 10. Rendering grafico (full o delta senza flicker)
   if (needsFullRedraw) {
     needsFullRedraw = false;
     ui.renderFull(tft, uiState, history24h);

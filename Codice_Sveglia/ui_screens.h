@@ -50,14 +50,17 @@ private:
   void drawClimateHumCard(const UiTheme& th, const UiState& st);
   void drawClimateComfortPill(const UiTheme& th, const UiState& st);
 
-  // Pagina 4: Menu 3x2
+  // Pagina 4: Menu 2x2 su 2 pagine (8 app)
+  void drawMenuHeader(const UiTheme& th, uint8_t menuPage);
   void drawMenuTile(const UiTheme& th, uint8_t idx, bool selected, const UiState& st);
 
-  // 6 Pagine Secondarie
+  // Pagine Secondarie
   void drawSubLed(const UiTheme& th, const UiState& st);
   void drawSubAlarm(const UiTheme& th, const UiState& st);
   void drawSubWeather(const UiTheme& th, const UiState& st);
   void drawSubGraph(const UiTheme& th, const UiState& st, const History24h& hist);
+  void drawSubBreath(const UiTheme& th, const UiState& st);
+  void drawSubBreathCardOnly(const UiTheme& th, const UiState& st);
   void drawSubSettings(const UiTheme& th, const UiState& st);
   void drawSubWebInfo(const UiTheme& th, const UiState& st);
   void drawSubSpeedtest(const UiTheme& th, const UiState& st);

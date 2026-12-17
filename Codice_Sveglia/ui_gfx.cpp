@@ -809,6 +809,22 @@ void AACanvas::drawGlobeIconAA(float cx, float cy, float size, uint16_t color) {
   drawArcAA(cx + r * 0.45f, cy, r * 0.85f, 125.0f, 235.0f, t * 0.85f, color);
 }
 
+void AACanvas::drawBreathIconAA(float cx, float cy, float size, uint16_t color) {
+  const float t = fmaxf(1.5f, size * 0.085f);
+  fillCircleAA(cx, cy, size * 0.13f, color);
+  drawCircleAA(cx, cy, size * 0.27f, t, color);
+  drawCircleAA(cx, cy, size * 0.41f, t * 0.85f, color);
+}
+
+void AACanvas::drawSpeedIconAA(float cx, float cy, float size, uint16_t color) {
+  const float t = fmaxf(1.6f, size * 0.09f);
+  // Tachimetro minimal con lancetta inclinata
+  const float r = size * 0.38f;
+  drawArcAA(cx, cy + size * 0.08f, r, 150.0f, 390.0f, t, color);
+  fillCircleAA(cx, cy + size * 0.08f, t * 0.8f, color);
+  drawCapsuleAA(cx, cy + size * 0.08f, cx + r * 0.58f, cy - r * 0.42f, t * 0.55f, color);
+}
+
 // ==========================================
 // QR CODE NITIDO CENTRATO IN BOX
 // ==========================================

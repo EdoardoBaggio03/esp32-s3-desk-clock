@@ -31,21 +31,21 @@ body{background:var(--bg);color:var(--txt);padding:16px;max-width:520px;margin:0
 .card h2{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--mut);margin-bottom:12px}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .stat{background:var(--sub);border-radius:14px;padding:12px;text-align:center}
-.stat .v{font-size:24px;font-weight:700;margin-top:2px}
+.stat .v{font-size:22px;font-weight:700;margin-top:2px}
 .stat .k{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.06em}
 .row{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px}
 .row:last-child{margin-bottom:0}
 label{font-size:14px;color:var(--txt)}
-input[type=text],input[type=password],input[type=number],input[type=time],select{
+input[type=text],input[type=url],input[type=password],input[type=number],input[type=time],select{
   background:var(--sub);color:var(--txt);border:1px solid var(--bd);border-radius:10px;padding:8px 10px;font-size:14px;width:100%
 }
 input[type=range]{width:100%;accent-color:var(--acc)}
 input[type=color]{width:48px;height:36px;border:none;border-radius:10px;background:none;cursor:pointer}
 input[type=checkbox]{width:20px;height:20px;accent-color:var(--acc)}
-.btn{background:var(--acc);color:#fff;border:none;border-radius:12px;padding:10px 14px;font-weight:600;font-size:14px;cursor:pointer;width:100%}
+.btn{display:inline-block;text-align:center;text-decoration:none;background:var(--acc);color:#fff;border:none;border-radius:12px;padding:10px 14px;font-weight:600;font-size:14px;cursor:pointer;width:100%}
 .btn.sec{background:var(--sub);color:var(--txt);border:1px solid var(--bd)}
 .btn:active{opacity:.85}
-.toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:var(--txt);color:var(--bg);padding:10px 16px;border-radius:99px;font-size:13px;opacity:0;pointer-events:none;transition:opacity .25s}
+.toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:var(--txt);color:var(--bg);padding:10px 16px;border-radius:99px;font-size:13px;opacity:0;pointer-events:none;transition:opacity .25s;z-index:99}
 .toast.show{opacity:1}
 .small{font-size:12px;color:var(--mut);margin-top:6px}
 </style>
@@ -68,14 +68,29 @@ input[type=checkbox]{width:20px;height:20px;accent-color:var(--acc)}
     <button class="btn" onclick="doAction('pomo_toggle')">Start / Pausa</button>
     <button class="btn sec" onclick="doAction('pomo_reset')">Reset Timer</button>
   </div>
-  <div class="row" style="margin-top:10px">
-    <span class="small" id="stSpeed">Speedtest: pronto</span>
-    <button class="btn sec" style="width:auto;padding:7px 12px;font-size:12px" onclick="doAction('speedtest')">Speedtest</button>
+  <div class="grid2" style="margin-top:8px">
+    <button class="btn sec" onclick="doAction('breath_start')">Respiro 4-4-4-4</button>
+    <button class="btn sec" onclick="doAction('speedtest')">Speedtest Rete</button>
   </div>
+  <p class="small" id="stSpeed">Speedtest: pronto</p>
 </div>
 
 <div class="card">
-  <h2>Luci LED &amp; Modalità Notte</h2>
+  <h2>Statistiche 7 Giorni (LittleFS)</h2>
+  <div class="grid2">
+    <div class="stat"><div class="k">Pomodoro Oggi</div><div class="v" id="stPomoDay">0</div></div>
+    <div class="stat"><div class="k">Pomodoro 7g</div><div class="v" id="stPomoWeek">0</div></div>
+    <div class="stat"><div class="k">Temp Media 7g</div><div class="v" id="stAvgT">--.-°</div></div>
+    <div class="stat"><div class="k">Umidità Media 7g</div><div class="v" id="stAvgH">--%</div></div>
+  </div>
+  <div style="margin-top:10px">
+    <a class="btn sec" href="/api/stats.csv">Scarica Storico CSV (7 Giorni)</a>
+  </div>
+  <p class="small" id="stFsInfo">Archivio LittleFS</p>
+</div>
+
+<div class="card">
+  <h2>Luci LED, Wind-Down &amp; Notte</h2>
   <div class="row"><label>Preset</label>
     <select id="ledPreset" style="max-width:190px">
       <option value="0">Caldo Braun</option>
@@ -90,9 +105,10 @@ input[type=checkbox]{width:20px;height:20px;accent-color:var(--acc)}
   <div class="row"><label>Luminosità LED (<span id="ledBriVal">70</span>)</label></div>
   <div class="row"><input type="range" id="ledBri" min="5" max="255" value="70" oninput="ledBriVal.textContent=this.value"></div>
   <div class="row"><label>Modalità Notte (LED + Suoni OFF)</label><input type="checkbox" id="nightEn"></div>
+  <div class="row"><label>Tramonto Wind-Down (30m prima)</label><input type="checkbox" id="windDownEn"></div>
   <div class="grid2">
-    <div><label class="small">Inizio (ora)</label><input type="number" id="nightStart" min="0" max="23" value="23"></div>
-    <div><label class="small">Fine (ora)</label><input type="number" id="nightEnd" min="0" max="23" value="7"></div>
+    <div><label class="small">Inizio Notte (ora)</label><input type="number" id="nightStart" min="0" max="23" value="23"></div>
+    <div><label class="small">Fine Notte (ora)</label><input type="number" id="nightEnd" min="0" max="23" value="7"></div>
   </div>
 </div>
 
@@ -111,6 +127,14 @@ input[type=checkbox]{width:20px;height:20px;accent-color:var(--acc)}
     <div><label class="small">Latitudine</label><input type="number" step="0.0001" id="wLat"></div>
     <div><label class="small">Longitudine</label><input type="number" step="0.0001" id="wLon"></div>
   </div>
+</div>
+
+<div class="card">
+  <h2>Webhook IoT (Home Assistant / HTTP)</h2>
+  <div class="row"><input type="url" id="webhookUrl" maxlength="128" placeholder="http://192.168.1.x:8123/api/webhook/..."></div>
+  <div class="row"><label>Invia su Avvio Pomodoro</label><input type="checkbox" id="whPomoStart"></div>
+  <div class="row"><label>Invia su Fine Pomodoro</label><input type="checkbox" id="whPomoEnd"></div>
+  <div class="row"><label>Invia su Avvio Sveglia</label><input type="checkbox" id="whAlarm"></div>
 </div>
 
 <div class="card">
@@ -135,6 +159,16 @@ input[type=checkbox]{width:20px;height:20px;accent-color:var(--acc)}
 <button class="btn" style="margin-bottom:12px" onclick="saveSettings()">Salva Impostazioni</button>
 
 <div class="card">
+  <h2>Backup &amp; Ripristino Configurazione</h2>
+  <div class="grid2">
+    <a class="btn sec" href="/api/backup">Scarica Backup .json</a>
+    <button class="btn sec" onclick="$('restoreFile').click()">Ripristina .json</button>
+  </div>
+  <input type="file" id="restoreFile" accept=".json,application/json" style="display:none" onchange="uploadBackup(this)">
+  <p class="small">Salva o ripristina tutte le preferenze NVS (la password Wi-Fi non viene esportata in chiaro).</p>
+</div>
+
+<div class="card">
   <h2>Aggiornamento Firmware (OTA)</h2>
   <form method="POST" action="/update" enctype="multipart/form-data" id="otaForm">
     <input type="file" name="update" accept=".bin" required style="margin-bottom:10px;width:100%">
@@ -148,9 +182,21 @@ input[type=checkbox]{width:20px;height:20px;accent-color:var(--acc)}
 <script>
 const $=id=>document.getElementById(id);
 let loaded=false;
-function showToast(m){const t=$('toast');t.textContent=m;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2200);}
+function showToast(m){const t=$('toast');t.textContent=m;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2400);}
 function rgbToHex(r,g,b){return '#'+[r,g,b].map(x=>x.toString(16).padStart(2,'0')).join('');}
 function hexToRgb(h){const n=parseInt(h.slice(1),16);return[(n>>16)&255,(n>>8)&255,n&255];}
+
+async function pollStats(){
+  try{
+    const r=await fetch('/api/stats');
+    const s=await r.json();
+    $('stPomoDay').textContent=s.pomoToday;
+    $('stPomoWeek').textContent=s.pomoWeek+' ('+s.pomoMinWeek+'m)';
+    $('stAvgT').textContent=s.hasClimate?(s.avgTemp7d.toFixed(1)+'°'):'--.-°';
+    $('stAvgH').textContent=s.hasClimate?(Math.round(s.avgHum7d)+'%'):'--%';
+    $('stFsInfo').textContent=(s.fsMounted?'LittleFS attivo':'Solo RAM (verifica Partition Scheme)')+' • '+s.hourlySamples+'/168 ore registrate';
+  }catch(e){}
+}
 
 async function poll(){
   try{
@@ -158,7 +204,7 @@ async function poll(){
     const d=await r.json();
     document.body.classList.toggle('dark',!!d.cfg.darkMode);
     $('netBadge').textContent=d.apMode?('AP '+d.ip):(d.wifiConnected?d.ip:'Offline');
-    $('stTime').textContent=d.time;
+    $('stTime').textContent=d.time+(d.windDown?' 🌇':(d.nightActive?' 🌙':''));
     $('stPomo').textContent=d.pomo+(d.pomoRunning?' *':'');
     $('stRoom').textContent=d.sensorValid?(d.temp.toFixed(1)+'° / '+Math.round(d.hum)+'%'):'--.-° / --%';
     $('stCity').textContent=d.cfg.weatherCity||'Meteo';
@@ -173,6 +219,7 @@ async function poll(){
       $('ledColor').value=rgbToHex(c.ledR,c.ledG,c.ledB);
       $('ledBri').value=c.ledBri; $('ledBriVal').textContent=c.ledBri;
       $('nightEn').checked=c.nightEn;
+      $('windDownEn').checked=c.windDownEn;
       $('nightStart').value=c.nightStart;
       $('nightEnd').value=c.nightEnd;
       $('alarmEn').checked=c.alarmEn;
@@ -181,6 +228,10 @@ async function poll(){
       $('wCity').value=c.weatherCity;
       $('wLat').value=c.weatherLat;
       $('wLon').value=c.weatherLon;
+      $('webhookUrl').value=c.webhookUrl||'';
+      $('whPomoStart').checked=!!c.whPomoStart;
+      $('whPomoEnd').checked=!!c.whPomoEnd;
+      $('whAlarm').checked=!!c.whAlarm;
       $('darkMode').checked=c.darkMode;
       $('buzzerEn').checked=c.buzzerEn;
       $('autoBri').checked=c.autoBri;
@@ -199,6 +250,7 @@ async function saveSettings(){
     ledR:r,ledG:g,ledB:b,
     ledBri:Number($('ledBri').value),
     nightEn:$('nightEn').checked,
+    windDownEn:$('windDownEn').checked,
     nightStart:Number($('nightStart').value),
     nightEnd:Number($('nightEnd').value),
     alarmEn:$('alarmEn').checked,
@@ -207,6 +259,10 @@ async function saveSettings(){
     weatherCity:$('wCity').value,
     weatherLat:Number($('wLat').value),
     weatherLon:Number($('wLon').value),
+    webhookUrl:$('webhookUrl').value.trim(),
+    whPomoStart:$('whPomoStart').checked,
+    whPomoEnd:$('whPomoEnd').checked,
+    whAlarm:$('whAlarm').checked,
     darkMode:$('darkMode').checked,
     buzzerEn:$('buzzerEn').checked,
     autoBri:$('autoBri').checked,
@@ -226,16 +282,32 @@ async function saveSettings(){
   }catch(e){showToast('Errore rete');}
 }
 
+async function uploadBackup(inp){
+  if(!inp.files||!inp.files[0])return;
+  try{
+    const txt=await inp.files[0].text();
+    const res=await fetch('/api/restore',{method:'POST',headers:{'Content-Type':'application/json'},body:txt});
+    if(res.ok){
+      loaded=false;
+      showToast('Backup ripristinato!');
+      poll();
+    }else showToast('File JSON non valido');
+  }catch(e){showToast('Errore ripristino');}
+  inp.value='';
+}
+
 async function doAction(act){
   try{
     await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:act})});
     showToast('Comando inviato');
-    setTimeout(poll,250);
+    setTimeout(()=>{poll();pollStats();},300);
   }catch(e){}
 }
 
 poll();
+pollStats();
 setInterval(poll,3000);
+setInterval(pollStats,15000);
 </script>
 </body>
 </html>
@@ -245,6 +317,7 @@ WebPortal::WebPortal()
     : _server(80),
       _cfg(nullptr),
       _cfgMgr(nullptr),
+      _statsMgr(nullptr),
       _apMode(false),
       _started(false),
       _rebootPending(false),
@@ -254,9 +327,10 @@ WebPortal::WebPortal()
   memset(&_flags, 0, sizeof(_flags));
 }
 
-void WebPortal::begin(AppConfig* cfg, ConfigManager* cfgMgr) {
+void WebPortal::begin(AppConfig* cfg, ConfigManager* cfgMgr, StatsLogger* statsMgr) {
   _cfg = cfg;
   _cfgMgr = cfgMgr;
+  _statsMgr = statsMgr;
 }
 
 void WebPortal::registerRoutes() {
@@ -266,12 +340,16 @@ void WebPortal::registerRoutes() {
   _server.on("/api/status", HTTP_GET, [this]() { handleApiStatus(); });
   _server.on("/api/settings", HTTP_POST, [this]() { handleApiSettings(); });
   _server.on("/api/action", HTTP_POST, [this]() { handleApiAction(); });
+  _server.on("/api/stats", HTTP_GET, [this]() { handleApiStats(); });
+  _server.on("/api/stats.csv", HTTP_GET, [this]() { handleApiStatsCsv(); });
+  _server.on("/api/backup", HTTP_GET, [this]() { handleApiBackup(); });
+  _server.on("/api/restore", HTTP_POST, [this]() { handleApiRestore(); });
   _server.on("/update", HTTP_GET, [this]() { handleUpdatePage(); });
   _server.on("/update", HTTP_POST,
              [this]() { handleUpdateDone(); },
              [this]() { handleUpdateUpload(); });
 
-  // Captive portal probe URLs (Android / iOS / Windows)
+  // Captive portal probe URLs
   _server.on("/generate_204", HTTP_GET, [this]() { handleRoot(); });
   _server.on("/hotspot-detect.html", HTTP_GET, [this]() { handleRoot(); });
   _server.on("/connecttest.txt", HTTP_GET, [this]() { handleRoot(); });
@@ -334,8 +412,8 @@ void WebPortal::handleApiStatus() {
 
   JsonDocument doc;
   doc["wifiConnected"] = _live.wifiConnected;
-  doc["apMode"] = _live.apMode;
-  doc["ip"] = _live.ipStr;
+  doc["apMode"]        = _live.apMode;
+  doc["ip"]            = _live.ipStr;
 
   char timeBuf[8];
   if (_live.hasValidTime) {
@@ -348,24 +426,25 @@ void WebPortal::handleApiStatus() {
   char pomoBuf[8];
   snprintf(pomoBuf, sizeof(pomoBuf), "%02d:%02d",
            _live.pomoSecondsLeft / 60, _live.pomoSecondsLeft % 60);
-  doc["pomo"] = pomoBuf;
-  doc["pomoRunning"] = _live.pomoRunning;
+  doc["pomo"]         = pomoBuf;
+  doc["pomoRunning"]  = _live.pomoRunning;
   doc["alarmRinging"] = _live.alarmRinging;
-  doc["nightActive"] = _live.nightActive;
+  doc["nightActive"]  = _live.nightActive;
+  doc["windDown"]     = _live.windDownActive;
 
-  doc["sensorValid"] = _live.sensorValid;
-  doc["temp"] = _live.tempC;
-  doc["hum"] = _live.humPct;
+  doc["sensorValid"]  = _live.sensorValid;
+  doc["temp"]         = _live.tempC;
+  doc["hum"]          = _live.humPct;
 
   doc["weatherValid"] = _live.weather.valid;
-  doc["weatherTemp"] = _live.weather.tempCurrent;
-  doc["weatherMin"] = _live.weather.tempMin;
-  doc["weatherMax"] = _live.weather.tempMax;
-  doc["weatherDesc"] = _live.weather.desc;
-  doc["stPhase"] = (uint8_t)_live.speedtest.phase;
-  doc["stMbps"] = _live.speedtest.downloadMbps;
-  doc["stPing"] = _live.speedtest.pingMs;
-  doc["stMsg"] = _live.speedtest.statusMsg;
+  doc["weatherTemp"]  = _live.weather.tempCurrent;
+  doc["weatherMin"]   = _live.weather.tempMin;
+  doc["weatherMax"]   = _live.weather.tempMax;
+  doc["weatherDesc"]  = _live.weather.desc;
+  doc["stPhase"]      = (uint8_t)_live.speedtest.phase;
+  doc["stMbps"]       = _live.speedtest.downloadMbps;
+  doc["stPing"]       = _live.speedtest.pingMs;
+  doc["stMsg"]        = _live.speedtest.statusMsg;
 
   JsonObject c = doc["cfg"].to<JsonObject>();
   c["darkMode"]    = _cfg->darkMode;
@@ -379,6 +458,7 @@ void WebPortal::handleApiStatus() {
   c["ledG"]        = _cfg->ledCustomG;
   c["ledB"]        = _cfg->ledCustomB;
   c["nightEn"]     = _cfg->nightModeEnabled;
+  c["windDownEn"]  = _cfg->windDownEnabled;
   c["nightStart"]  = _cfg->nightStartHour;
   c["nightEnd"]    = _cfg->nightEndHour;
   c["pomoMin"]     = _cfg->pomoMinutes;
@@ -388,9 +468,13 @@ void WebPortal::handleApiStatus() {
   c["weatherLat"]  = _cfg->weatherLat;
   c["weatherLon"]  = _cfg->weatherLon;
   c["weatherCity"] = _cfg->weatherCity;
+  c["webhookUrl"]  = _cfg->webhookUrl;
+  c["whPomoStart"] = _cfg->whPomoStart;
+  c["whPomoEnd"]   = _cfg->whPomoEnd;
+  c["whAlarm"]     = _cfg->whAlarmStart;
   c["wifiSsid"]    = _cfg->wifiSsid;
 
-  char out[1088];
+  static char out[1408];
   serializeJson(doc, out, sizeof(out));
   _server.send(200, "application/json", out);
 }
@@ -434,9 +518,10 @@ void WebPortal::handleApiSettings() {
   if (doc["ledG"].is<int>())   _cfg->ledCustomG = (uint8_t)constrain(doc["ledG"].as<int>(), 0, 255);
   if (doc["ledB"].is<int>())   _cfg->ledCustomB = (uint8_t)constrain(doc["ledB"].as<int>(), 0, 255);
 
-  if (doc["nightEn"].is<bool>())  _cfg->nightModeEnabled = doc["nightEn"].as<bool>();
-  if (doc["nightStart"].is<int>()) _cfg->nightStartHour = (uint8_t)(constrain(doc["nightStart"].as<int>(), 0, 23));
-  if (doc["nightEnd"].is<int>())   _cfg->nightEndHour = (uint8_t)(constrain(doc["nightEnd"].as<int>(), 0, 23));
+  if (doc["nightEn"].is<bool>())    _cfg->nightModeEnabled = doc["nightEn"].as<bool>();
+  if (doc["windDownEn"].is<bool>()) _cfg->windDownEnabled = doc["windDownEn"].as<bool>();
+  if (doc["nightStart"].is<int>())  _cfg->nightStartHour = (uint8_t)(constrain(doc["nightStart"].as<int>(), 0, 23));
+  if (doc["nightEnd"].is<int>())    _cfg->nightEndHour = (uint8_t)(constrain(doc["nightEnd"].as<int>(), 0, 23));
 
   if (doc["pomoMin"].is<int>()) {
     const uint8_t pm = (uint8_t)constrain(doc["pomoMin"].as<int>(), 5, 60);
@@ -466,6 +551,17 @@ void WebPortal::handleApiSettings() {
       _cfg->weatherCity[sizeof(_cfg->weatherCity) - 1] = '\0';
     }
   }
+
+  if (doc["webhookUrl"].is<const char*>()) {
+    const char* wh = doc["webhookUrl"].as<const char*>();
+    if (wh) {
+      strncpy(_cfg->webhookUrl, wh, sizeof(_cfg->webhookUrl) - 1);
+      _cfg->webhookUrl[sizeof(_cfg->webhookUrl) - 1] = '\0';
+    }
+  }
+  if (doc["whPomoStart"].is<bool>()) _cfg->whPomoStart = doc["whPomoStart"].as<bool>();
+  if (doc["whPomoEnd"].is<bool>())   _cfg->whPomoEnd = doc["whPomoEnd"].as<bool>();
+  if (doc["whAlarm"].is<bool>())     _cfg->whAlarmStart = doc["whAlarm"].as<bool>();
 
   if (doc["wifiSsid"].is<const char*>()) {
     const char* newSsid = doc["wifiSsid"].as<const char*>();
@@ -519,6 +615,66 @@ void WebPortal::handleApiAction() {
     _flags.weatherChanged = true;
   } else if (strcmp(act, "speedtest") == 0) {
     _flags.speedtestRequested = true;
+  } else if (strcmp(act, "breath_start") == 0) {
+    _flags.breathStartRequested = true;
+  }
+  _server.send(200, "application/json", "{\"ok\":true}");
+}
+
+void WebPortal::handleApiStats() {
+  if (!_statsMgr) {
+    _server.send(500, "application/json", "{\"err\":\"no_stats\"}");
+    return;
+  }
+  const uint32_t todayKey = StatsLogger::makeDayKey(
+      _live.hasValidTime, _live.fullYear, _live.month1to12, _live.mday);
+  static char out[768];
+  _statsMgr->writeStatsJson(todayKey, out, sizeof(out));
+  _server.send(200, "application/json", out);
+}
+
+void WebPortal::handleApiStatsCsv() {
+  if (!_statsMgr) {
+    _server.send(500, "text/plain", "Stats unavailable");
+    return;
+  }
+  // Streaming chunked riga per riga: zero picchi di RAM
+  _statsMgr->streamCsv(_server);
+}
+
+void WebPortal::handleApiBackup() {
+  if (!_cfg) {
+    _server.send(500, "application/json", "{\"err\":\"no_cfg\"}");
+    return;
+  }
+  static char out[1280];
+  ConfigManager::exportBackupJson(*_cfg, out, sizeof(out));
+  _server.sendHeader("Content-Disposition", "attachment; filename=\"deskclock_config.json\"");
+  _server.send(200, "application/json", out);
+}
+
+void WebPortal::handleApiRestore() {
+  if (!_cfg || !_cfgMgr) {
+    _server.send(500, "application/json", "{\"ok\":false}");
+    return;
+  }
+  bool wifiChg = false, weatherChg = false, rotChg = false;
+  if (!ConfigManager::importBackupJson(_server.arg("plain").c_str(), *_cfg,
+                                       wifiChg, weatherChg, rotChg)) {
+    _server.send(400, "application/json", "{\"ok\":false,\"err\":\"invalid_backup\"}");
+    return;
+  }
+
+  _cfgMgr->save(*_cfg);
+  _flags.settingsChanged = true;
+  _flags.wifiChanged     |= wifiChg;
+  _flags.weatherChanged  |= weatherChg;
+  _flags.rotationChanged |= rotChg;
+  _flags.pomoResetRequested = true;
+
+  if (wifiChg) {
+    _rebootPending = true;
+    _rebootAtMs = millis();
   }
   _server.send(200, "application/json", "{\"ok\":true}");
 }

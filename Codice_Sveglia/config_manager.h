@@ -33,10 +33,11 @@ struct AppConfig {
   uint8_t ledCustomG;
   uint8_t ledCustomB;
 
-  // Modalità Notte (spegne LED e suoni)
+  // Modalità Notte & Wind-Down (tramonto 30 min prima)
   bool nightModeEnabled;
   uint8_t nightStartHour;   // 0..23 (default 23)
   uint8_t nightEndHour;     // 0..23 (default 7)
+  bool windDownEnabled;     // sfuma LED verso ambra/rosso 30 min prima della notte
 
   // Pomodoro
   uint8_t pomoMinutes;      // 5..60
@@ -50,6 +51,12 @@ struct AppConfig {
   float weatherLat;
   float weatherLon;
   char weatherCity[24];
+
+  // Webhook IoT (opzionale, disattivo se vuoto)
+  char webhookUrl[129];
+  bool whPomoStart;
+  bool whPomoEnd;
+  bool whAlarmStart;
 };
 
 class ConfigManager {
@@ -59,6 +66,17 @@ public:
   bool save(const AppConfig& cfg);
 
   static bool isInNightWindow(const AppConfig& cfg, uint8_t currentHour);
+
+  // Restituisce 0.0 se fuori dal Wind-Down, oppure 0.0..1.0 nei 30 min prima di nightStartHour
+  static float calcWindDownProgress(const AppConfig& cfg, bool hasValidTime,
+                                    uint8_t hour, uint8_t minute, uint8_t second);
+
+  // Serializza tutte le impostazioni in JSON per Backup (esclude wifiPass per sicurezza)
+  static size_t exportBackupJson(const AppConfig& cfg, char* outBuf, size_t outCap);
+
+  // Ripristina impostazioni da JSON di Backup, validando i range (preserva Wi-Fi se non presente)
+  static bool importBackupJson(const char* jsonStr, AppConfig& cfg,
+                               bool& outWifiChanged, bool& outWeatherChanged, bool& outRotChanged);
 };
 
 #endif // CONFIG_MANAGER_H
