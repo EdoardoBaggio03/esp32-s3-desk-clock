@@ -76,7 +76,8 @@ public:
   void drawBellIconAA(float cx, float cy, float size, uint16_t color);
   void drawWeatherIconAA(float cx, float cy, float size, WeatherIcon icon,
                          uint16_t sunCol, uint16_t cloudCol, uint16_t rainCol);
-  void drawGraphIconAA(float cx, float cy, float size, uint16_t color);
+  void drawTimerIconAA(float cx, float cy, float size, uint16_t color);
+  void drawStopwatchIconAA(float cx, float cy, float size, uint16_t color);
   void drawGearIconAA(float cx, float cy, float size, uint16_t color);
   void drawGlobeIconAA(float cx, float cy, float size, uint16_t color);
   void drawBreathIconAA(float cx, float cy, float size, uint16_t color);

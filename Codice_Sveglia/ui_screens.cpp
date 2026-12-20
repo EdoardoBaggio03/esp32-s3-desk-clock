@@ -4,6 +4,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "buzzer_audio.h"
+#include "led_effects.h"
+
 #include <Fonts/FreeSansBold18pt7b.h>
 #include <Fonts/FreeSansBold12pt7b.h>
 #include <Fonts/FreeSansBold9pt7b.h>
@@ -13,18 +16,14 @@ static const char* const GIORNI_IT[7] = {"DOM", "LUN", "MAR", "MER", "GIO", "VEN
 static const char* const MESI_IT[12]  = {"GEN", "FEB", "MAR", "APR", "MAG", "GIU",
                                          "LUG", "AGO", "SET", "OTT", "NOV", "DIC"};
 
-static const char* const LED_PRESET_NAMES[LED_PRESET_COUNT] = {
-  "Caldo Braun",
-  "Focus Arancio",
-  "Relax Blu",
-  "Arcobaleno",
-  "Custom Web",
-  "Spento"
+static const char* const SCREEN_TIMEOUT_NAMES[SCR_TO_COUNT] = {
+  "30s", "1 min", "2 min", "5 min", "10 min", "Mai"
 };
 
-static const char* const MENU_LABELS[8] = {
-  "Luci", "Sveglia", "Meteo", "Grafico",
-  "Respiro", "Speedtest", "Opzioni", "WebApp"
+static const char* const MENU_LABELS[MENU_ITEM_COUNT] = {
+  "Luci", "Sveglia", "Timer", "Cronom.",
+  "Meteo", "Respiro", "Speedtest", "Opzioni",
+  "WebApp"
 };
 
 static constexpr int16_t SCR_W = 320;
@@ -135,11 +134,19 @@ void UiRenderer::drawPageDots(const UiTheme& th, Page activePage) {
   }
 }
 
-void UiRenderer::drawAlarmBanner(const UiTheme& th) {
+void UiRenderer::drawAlertBanner(const UiTheme& th, const UiState& st) {
+  // Margine opaco per staccare nettamente il banner dalle card sottostanti (TEMP/UMIDITA)
+  _canvas.fillRoundRectAA(14.0f, 192.0f, 292.0f, 42.0f, 21.0f, th.bg);
   _canvas.fillRoundRectAA(16.0f, 194.0f, 288.0f, 38.0f, 19.0f, th.accent);
-  _canvas.drawBellIconAA(38.0f, 213.0f, 18.0f, th.bg);
-  _canvas.drawFittedText("SVEGLIA! CLICK PER SPEGNERE", 52, 194, 244, 38,
-                         &FreeSansBold9pt7b, &FreeSans9pt7b, th.bg, 6);
+  if (st.alarmRinging) {
+    _canvas.drawBellIconAA(38.0f, 213.0f, 18.0f, th.bg);
+    _canvas.drawFittedText("SVEGLIA! CLICK O TOUCH", 52, 194, 244, 38,
+                           &FreeSansBold9pt7b, &FreeSans9pt7b, th.bg, 6);
+  } else if (st.timerRinging) {
+    _canvas.drawTimerIconAA(38.0f, 213.0f, 18.0f, th.bg);
+    _canvas.drawFittedText("TIMER SCADUTO! STOP", 52, 194, 244, 38,
+                           &FreeSansBold9pt7b, &FreeSans9pt7b, th.bg, 6);
+  }
 }
 
 void UiRenderer::drawTempValueCentered(const UiTheme& th, float tempC, bool valid,
@@ -422,15 +429,17 @@ void UiRenderer::drawClimateComfortPill(const UiTheme& th, const UiState& st) {
 }
 
 // ==========================================
-// PAGINA 4: MENU APP 2x2 SU 2 PAGINE (8 APP)
+// PAGINA 4: MENU APP 2x2 SU 3 PAGINE (9 APP)
 // ==========================================
 void UiRenderer::drawMenuHeader(const UiTheme& th, uint8_t menuPage) {
   char hdr[24];
-  snprintf(hdr, sizeof(hdr), "MENU APP  %u/2", (unsigned)(menuPage + 1));
+  const uint8_t totalPages = (uint8_t)((MENU_ITEM_COUNT + 3U) / 4U);
+  snprintf(hdr, sizeof(hdr), "MENU APP  %u/%u", (unsigned)(menuPage + 1), (unsigned)totalPages);
   drawHeaderTitle(th, hdr);
 }
 
 void UiRenderer::drawMenuTile(const UiTheme& th, uint8_t idx, bool selected, const UiState& st) {
+  if (idx >= MENU_ITEM_COUNT) return;
   const uint8_t localIdx = idx % 4;
   const uint8_t col = localIdx % 2;
   const uint8_t row = localIdx / 2;
@@ -456,12 +465,10 @@ void UiRenderer::drawMenuTile(const UiTheme& th, uint8_t idx, bool selected, con
   subBuf[0] = '\0';
 
   switch (idx) {
-    case 0: {
+    case 0:
       _canvas.drawBulbIconAA(icx, icy, 28.0f, iconCol);
-      const char* pShort[LED_PRESET_COUNT] = {"Braun", "Focus", "Relax", "Rainbow", "Custom", "OFF"};
-      snprintf(subBuf, sizeof(subBuf), "%s", pShort[st.ledPreset < LED_PRESET_COUNT ? st.ledPreset : 0]);
+      snprintf(subBuf, sizeof(subBuf), "%s", LedEffects::presetShortName(st.ledPreset));
       break;
-    }
     case 1:
       _canvas.drawBellIconAA(icx, icy, 28.0f, st.alarmEnabled ? th.accent : iconCol);
       if (st.alarmEnabled) {
@@ -471,6 +478,25 @@ void UiRenderer::drawMenuTile(const UiTheme& th, uint8_t idx, bool selected, con
       }
       break;
     case 2:
+      _canvas.drawTimerIconAA(icx, icy, 28.0f, (st.timerRunning || st.timerRinging) ? th.accent : iconCol);
+      if (st.timerRunning || st.timerSecLeft > 0) {
+        snprintf(subBuf, sizeof(subBuf), "%02lu:%02lu",
+                 (unsigned long)(st.timerSecLeft / 60UL), (unsigned long)(st.timerSecLeft % 60UL));
+      } else {
+        snprintf(subBuf, sizeof(subBuf), "Conto");
+      }
+      break;
+    case 3:
+      _canvas.drawStopwatchIconAA(icx, icy, 28.0f, st.swRunning ? th.okColor : iconCol);
+      if (st.swRunning || st.swElapsedMs > 0) {
+        const uint32_t totSec = st.swElapsedMs / 1000UL;
+        snprintf(subBuf, sizeof(subBuf), "%02lu:%02lu",
+                 (unsigned long)((totSec / 60UL) % 100UL), (unsigned long)(totSec % 60UL));
+      } else {
+        snprintf(subBuf, sizeof(subBuf), "Start");
+      }
+      break;
+    case 4:
       _canvas.drawWeatherIconAA(icx, icy, 30.0f, st.weather.icon, th.accent, th.textMuted, th.infoColor);
       if (st.weather.valid) {
         snprintf(subBuf, sizeof(subBuf), "%.1f C", st.weather.tempCurrent);
@@ -478,15 +504,11 @@ void UiRenderer::drawMenuTile(const UiTheme& th, uint8_t idx, bool selected, con
         snprintf(subBuf, sizeof(subBuf), "Live");
       }
       break;
-    case 3:
-      _canvas.drawGraphIconAA(icx, icy, 28.0f, iconCol);
-      snprintf(subBuf, sizeof(subBuf), "24 ore");
-      break;
-    case 4:
+    case 5:
       _canvas.drawBreathIconAA(icx, icy, 28.0f, iconCol);
       snprintf(subBuf, sizeof(subBuf), "4-4-4-4");
       break;
-    case 5:
+    case 6:
       _canvas.drawSpeedIconAA(icx, icy, 28.0f, iconCol);
       if (st.speedtest.phase == ST_DONE) {
         snprintf(subBuf, sizeof(subBuf), "%.0f Mbps", st.speedtest.downloadMbps);
@@ -494,11 +516,11 @@ void UiRenderer::drawMenuTile(const UiTheme& th, uint8_t idx, bool selected, con
         snprintf(subBuf, sizeof(subBuf), "Rete");
       }
       break;
-    case 6:
+    case 7:
       _canvas.drawGearIconAA(icx, icy, 28.0f, iconCol);
       snprintf(subBuf, sizeof(subBuf), "Sistema");
       break;
-    case 7:
+    case 8:
     default:
       _canvas.drawGlobeIconAA(icx, icy, 28.0f, iconCol);
       snprintf(subBuf, sizeof(subBuf), "QR & IP");
@@ -526,26 +548,25 @@ void UiRenderer::drawSubLed(const UiTheme& th, const UiState& st) {
     _canvas.drawRoundRectAA(17.0f, 41.0f, 286.0f, 76.0f, 17.5f, 2.0f, th.accent);
   }
 
-  // Anteprima colore del preset
-  uint16_t swatchCol = th.accent;
-  switch (st.ledPreset) {
-    case LED_PRESET_WARM_BRAUN:   swatchCol = AACanvas::rgb888to565(255, 175, 80); break;
-    case LED_PRESET_FOCUS_ORANGE: swatchCol = AACanvas::rgb888to565(255, 95, 15);  break;
-    case LED_PRESET_RELAX_BLUE:   swatchCol = AACanvas::rgb888to565(60, 145, 255); break;
-    case LED_PRESET_RAINBOW:      swatchCol = th.okColor; break;
-    case LED_PRESET_CUSTOM_WEB:   swatchCol = AACanvas::rgb888to565(st.ledCustomR, st.ledCustomG, st.ledCustomB); break;
-    default:                      swatchCol = th.cardSubtle; break;
-  }
+  // Anteprima colore del preset (13 LED WS2812B)
+  AppConfig tmpCfg;
+  tmpCfg.ledCustomR = st.ledCustomR;
+  tmpCfg.ledCustomG = st.ledCustomG;
+  tmpCfg.ledCustomB = st.ledCustomB;
+  uint8_t sr = 255, sg = 175, sb = 80;
+  LedEffects::presetSwatchRgb(st.ledPreset, tmpCfg, sr, sg, sb);
+  const uint16_t swatchCol = (st.ledPreset == LED_PRESET_OFF)
+                                 ? th.cardSubtle
+                                 : AACanvas::rgb888to565(sr, sg, sb);
   _canvas.fillCircleAA(48.0f, 79.0f, 16.0f, swatchCol);
   _canvas.drawCircleAA(48.0f, 79.0f, 16.0f, 1.5f, th.cardBorder);
 
-  _canvas.drawLeftTextInBox(st.subEditing && sel0 ? "PRESET (RUOTA)" : "PRESET LED",
+  _canvas.drawLeftTextInBox(st.subEditing && sel0 ? "PRESET (RUOTA)" : "PRESET LED (13)",
                             78, 48, 210, 18, &FreeSans9pt7b, th.textMuted);
-  const uint8_t pIdx = (st.ledPreset < LED_PRESET_COUNT) ? st.ledPreset : 0;
-  _canvas.drawLeftTextInBox(LED_PRESET_NAMES[pIdx], 78, 72, 214, 32,
+  _canvas.drawLeftTextInBox(LedEffects::presetName(st.ledPreset), 78, 72, 214, 32,
                             &FreeSansBold12pt7b, th.textPrimary);
 
-  // Card 1: Luminosità LED
+  // Card 1: Luminosità LED (limitata a LED_MAX_SAFE_BRIGHTNESS per sicurezza 5V)
   const bool sel1 = (st.subCursor == 1);
   _canvas.drawCard(16, 128, 288, 56, 16.0f,
                    (sel1 && st.subEditing) ? th.accentSoft : th.card,
@@ -554,13 +575,14 @@ void UiRenderer::drawSubLed(const UiTheme& th, const UiState& st) {
     _canvas.drawRoundRectAA(17.0f, 129.0f, 286.0f, 54.0f, 15.5f, 2.0f, th.accent);
   }
 
-  const int pct = (int)((st.ledBrightness * 100) / 255);
+  const int clampedBri = (st.ledBrightness > LED_MAX_SAFE_BRIGHTNESS) ? LED_MAX_SAFE_BRIGHTNESS : st.ledBrightness;
+  const int pct = (int)((clampedBri * 100) / LED_MAX_SAFE_BRIGHTNESS);
   char briBuf[24];
   snprintf(briBuf, sizeof(briBuf), "LUMINOSITA  %d%%", pct);
   _canvas.drawLeftTextInBox(briBuf, 30, 134, 256, 20, &FreeSans9pt7b, th.textMuted);
 
   _canvas.fillRoundRectAA(30.0f, 162.0f, 260.0f, 10.0f, 5.0f, th.cardSubtle);
-  const float fillW = fmaxf(10.0f, 260.0f * ((float)st.ledBrightness / 255.0f));
+  const float fillW = fmaxf(10.0f, 260.0f * ((float)clampedBri / (float)LED_MAX_SAFE_BRIGHTNESS));
   _canvas.fillRoundRectAA(30.0f, 162.0f, fillW, 10.0f, 5.0f, th.accent);
 
   // Pillola 2: Indietro
@@ -630,7 +652,174 @@ void UiRenderer::drawSubAlarm(const UiTheme& th, const UiState& st) {
 }
 
 // ==========================================
-// SUB 3: METEO OPEN-METEO
+// SUB 3: TIMER CONTO ALLA ROVESCIA
+// ==========================================
+void UiRenderer::drawSubTimerCardOnly(const UiTheme& th, const UiState& st) {
+  _canvas.fillRect(14, 38, 292, 114, th.bg);
+  _canvas.drawCard(16, 40, 288, 108, 20.0f, th.card, th.cardBorder, th.shadow);
+
+  const bool editM = (st.subCursor == 2 && st.subEditing);
+  const bool editS = (st.subCursor == 3 && st.subEditing);
+  if (editM || editS) {
+    _canvas.drawRoundRectAA(17.0f, 41.0f, 286.0f, 106.0f, 19.5f, 2.0f, th.accent);
+  }
+
+  const uint8_t mm = (uint8_t)((st.timerSecLeft / 60UL) > 99UL ? 99UL : (st.timerSecLeft / 60UL));
+  const uint8_t ss = (uint8_t)(st.timerSecLeft % 60UL);
+  const uint16_t digitCol = (st.timerRunning || st.timerRinging || editM || editS)
+                                ? th.accent
+                                : th.textPrimary;
+
+  _canvas.drawTimeDisplayAA(mm, ss,
+                            16, 44, 288, 76,
+                            38.0f, 58.0f, 7.2f,
+                            digitCol, st.timerRunning ? th.accent : th.cardSubtle);
+
+  if (editM || st.subCursor == 2) {
+    _canvas.fillRoundRectAA(66.0f, 122.0f, 80.0f, 4.0f, 2.0f, editM ? th.accent : th.cardBorder);
+  }
+  if (editS || st.subCursor == 3) {
+    _canvas.fillRoundRectAA(174.0f, 122.0f, 80.0f, 4.0f, 2.0f, editS ? th.accent : th.cardBorder);
+  }
+
+  // Barra progresso conto alla rovescia
+  const float barX = 36.0f;
+  const float barY = 132.0f;
+  const float barW = 248.0f;
+  _canvas.fillRoundRectAA(barX, barY, barW, 7.0f, 3.5f, th.cardSubtle);
+  const float tot = (st.timerTotalSec > 0UL) ? (float)st.timerTotalSec : 1.0f;
+  float prog = (float)st.timerSecLeft / tot;
+  if (prog < 0.0f) prog = 0.0f;
+  if (prog > 1.0f) prog = 1.0f;
+  if (st.timerSecLeft > 0UL) {
+    _canvas.fillRoundRectAA(barX, barY, fmaxf(7.0f, barW * prog), 7.0f, 3.5f, th.accent);
+  }
+}
+
+void UiRenderer::drawSubTimer(const UiTheme& th, const UiState& st) {
+  drawHeaderTitle(th, "< TIMER");
+  drawSubTimerCardOnly(th, st);
+
+  // 4 pulsanti rapidi: Avvia/Pausa, Reset, Min, Sec
+  const char* btns[4] = {
+    st.timerRunning ? "Pausa" : "Avvia",
+    "Reset",
+    "Min",
+    "Sec"
+  };
+  for (uint8_t i = 0; i < 4; i++) {
+    const int16_t bx = 16 + (int16_t)i * 74;
+    const int16_t bw = 66;
+    const bool sel = (st.subCursor == i);
+    uint16_t bg = th.card;
+    uint16_t txt = th.textPrimary;
+    if (i == 0 && st.timerRunning) {
+      bg = th.accent; txt = th.bg;
+    } else if (sel && st.subEditing) {
+      bg = th.accent; txt = th.bg;
+    } else if (sel) {
+      bg = th.accentSoft; txt = th.accent;
+    }
+    _canvas.drawCard(bx, 156, bw, 38, 13.0f, bg, sel ? th.accent : th.cardBorder, th.shadow);
+    if (sel) {
+      _canvas.drawRoundRectAA((float)bx + 1.0f, 157.0f, (float)bw - 2.0f, 36.0f, 12.5f, 1.8f, th.accent);
+    }
+    _canvas.drawFittedText(btns[i], bx, 156, bw, 38, &FreeSans9pt7b, nullptr, txt, 3);
+  }
+
+  // Pillola 4: Torna al Menu
+  const bool selBack = (st.subCursor == 4);
+  _canvas.drawCard(16, 200, 288, 32, 16.0f,
+                   selBack ? th.accent : th.card,
+                   selBack ? th.accent : th.cardBorder, th.shadow);
+  const char* footTxt = st.subEditing ? "RUOTA VALORE  |  CLICK OK" : "< TORNA AL MENU";
+  _canvas.drawFittedText(footTxt, 16, 200, 288, 32,
+                         &FreeSansBold9pt7b, &FreeSans9pt7b,
+                         selBack ? th.bg : th.textPrimary, 8);
+}
+
+// ==========================================
+// SUB 4: CRONOMETRO (MM:SS.d / HH:MM:SS + GIRO)
+// ==========================================
+static void formatStopwatch(uint32_t ms, char* buf, size_t cap) {
+  const uint32_t totalSec = ms / 1000UL;
+  const uint32_t hours    = totalSec / 3600UL;
+  const uint32_t mins     = (totalSec / 60UL) % 60UL;
+  const uint32_t secs     = totalSec % 60UL;
+  const uint32_t tenths   = (ms / 100UL) % 10UL;
+  if (hours > 0UL) {
+    snprintf(buf, cap, "%02lu:%02lu:%02lu",
+             (unsigned long)hours, (unsigned long)mins, (unsigned long)secs);
+  } else {
+    snprintf(buf, cap, "%02lu:%02lu.%lu",
+             (unsigned long)mins, (unsigned long)secs, (unsigned long)tenths);
+  }
+}
+
+void UiRenderer::drawSubStopwatchCardOnly(const UiTheme& th, const UiState& st) {
+  _canvas.fillRect(14, 38, 292, 120, th.bg);
+  _canvas.drawCard(16, 40, 288, 114, 20.0f, th.card, th.cardBorder, th.shadow);
+
+  // Stato in alto nella card
+  const uint16_t stDot = st.swRunning ? th.okColor : (st.swElapsedMs > 0UL ? th.accent : th.textMuted);
+  const char* stLbl = st.swRunning ? "IN CORSO" : (st.swElapsedMs > 0UL ? "IN PAUSA" : "PRONTO");
+  _canvas.fillCircleAA(36.0f, 56.0f, 4.5f, stDot);
+  _canvas.drawLeftTextInBox(stLbl, 46, 47, 130, 18, &FreeSansBold9pt7b, stDot);
+
+  // Tempo principale MM:SS.d (o HH:MM:SS)
+  char timeBuf[16];
+  formatStopwatch(st.swElapsedMs, timeBuf, sizeof(timeBuf));
+  _canvas.drawFittedText(timeBuf, 24, 66, 272, 48,
+                         &FreeSansBold18pt7b, &FreeSansBold12pt7b,
+                         st.swRunning ? th.accent : th.textPrimary, 8);
+
+  // Riga Giro / Lap in basso nella card
+  char lapBuf[32];
+  if (st.swLapCount > 0) {
+    char lapTime[16];
+    formatStopwatch(st.swLapMs, lapTime, sizeof(lapTime));
+    snprintf(lapBuf, sizeof(lapBuf), "GIRO #%u   %s", (unsigned)st.swLapCount, lapTime);
+  } else {
+    snprintf(lapBuf, sizeof(lapBuf), "NESSUN GIRO REGISTRATO");
+  }
+  _canvas.fillRoundRectAA(32.0f, 122.0f, 256.0f, 22.0f, 11.0f, th.cardSubtle);
+  _canvas.drawFittedText(lapBuf, 36, 122, 248, 22, nullptr, nullptr, th.textMuted, 4);
+}
+
+void UiRenderer::drawSubStopwatch(const UiTheme& th, const UiState& st) {
+  drawHeaderTitle(th, "< CRONOMETRO");
+  drawSubStopwatchCardOnly(th, st);
+
+  const char* btns[4] = {
+    st.swRunning ? "Stop" : "Start",
+    "Giro",
+    "Reset",
+    "Menu"
+  };
+  for (uint8_t i = 0; i < 4; i++) {
+    const int16_t bx = 16 + (int16_t)i * 74;
+    const int16_t bw = 66;
+    const bool sel = (st.subCursor == i);
+    uint16_t bg = th.card;
+    uint16_t txt = th.textPrimary;
+    if (i == 0 && st.swRunning) {
+      bg = th.okColor; txt = th.bg;
+    } else if (sel) {
+      bg = th.accentSoft; txt = th.accent;
+    }
+    _canvas.drawCard(bx, 164, bw, 46, 15.0f, bg, sel ? th.accent : th.cardBorder, th.shadow);
+    if (sel) {
+      _canvas.drawRoundRectAA((float)bx + 1.0f, 165.0f, (float)bw - 2.0f, 44.0f, 14.5f, 2.0f, th.accent);
+    }
+    _canvas.drawFittedText(btns[i], bx, 164, bw, 46, &FreeSans9pt7b, nullptr, txt, 4);
+  }
+
+  _canvas.drawFittedText("RUOTA SELEZIONA  |  CLICK CONFERMA",
+                         16, 218, 288, 18, nullptr, nullptr, th.textMuted, 4);
+}
+
+// ==========================================
+// SUB 5: METEO OPEN-METEO
 // ==========================================
 void UiRenderer::drawSubWeather(const UiTheme& th, const UiState& st) {
   drawHeaderTitle(th, "< METEO");
@@ -670,82 +859,6 @@ void UiRenderer::drawSubWeather(const UiTheme& th, const UiState& st) {
   _canvas.drawFittedText(selBack ? "< MENU" : "AGGIORNA", 186, 168, 114, 56,
                          &FreeSansBold9pt7b, &FreeSans9pt7b,
                          selBack ? th.bg : th.accent, 6);
-}
-
-// ==========================================
-// SUB 4: GRAFICO 24H
-// ==========================================
-void UiRenderer::drawSubGraph(const UiTheme& th, const UiState& st, const History24h& hist) {
-  drawHeaderTitle(th, "< GRAFICO 24H");
-
-  _canvas.drawCard(16, 40, 288, 148, 18.0f, th.card, th.cardBorder, th.shadow);
-
-  if (hist.count < 2) {
-    _canvas.drawFittedText("Raccolta dati 24h in corso...", 24, 84, 272, 26,
-                           &FreeSans9pt7b, nullptr, th.textMuted, 8);
-    char curBuf[32];
-    if (st.sensorValid) {
-      snprintf(curBuf, sizeof(curBuf), "Attuale: %.1f C  |  %d%%", st.tempC, (int)roundf(st.humPct));
-    } else {
-      snprintf(curBuf, sizeof(curBuf), "Attesa lettura DHT22...");
-    }
-    _canvas.drawFittedText(curBuf, 24, 116, 272, 24, &FreeSansBold9pt7b, nullptr, th.textPrimary, 8);
-  } else {
-    // Calcola min/max su tutti i campioni validi
-    int16_t tMin = 32767, tMax = -32768;
-    uint8_t hMin = 100, hMax = 0;
-    const uint8_t startIdx = (hist.count == History24h::CAPACITY) ? hist.head : 0;
-
-    for (uint8_t i = 0; i < hist.count; i++) {
-      const uint8_t idx = (uint8_t)((startIdx + i) % History24h::CAPACITY);
-      if (hist.tempX10[idx] < tMin) tMin = hist.tempX10[idx];
-      if (hist.tempX10[idx] > tMax) tMax = hist.tempX10[idx];
-      if (hist.hum[idx] < hMin) hMin = hist.hum[idx];
-      if (hist.hum[idx] > hMax) hMax = hist.hum[idx];
-    }
-
-    // Legenda compatta in alto nella card
-    char legT[22], legH[18];
-    snprintf(legT, sizeof(legT), "T %.1f-%.1fC", tMin / 10.0f, tMax / 10.0f);
-    snprintf(legH, sizeof(legH), "U %u-%u%%", (unsigned)hMin, (unsigned)hMax);
-    _canvas.fillCircleAA(30.0f, 54.0f, 3.5f, th.accent);
-    _canvas.drawLeftTextInBox(legT, 38, 46, 130, 16, nullptr, th.textPrimary);
-    _canvas.fillCircleAA(182.0f, 54.0f, 3.5f, th.okColor);
-    _canvas.drawLeftTextInBox(legH, 190, 46, 104, 16, nullptr, th.textPrimary);
-
-    // Griglia orizzontale morbida
-    const float gx = 28.0f;
-    const float gy = 68.0f;
-    const float gw = 264.0f;
-    const float gh = 104.0f;
-    for (int r = 0; r <= 3; r++) {
-      const int16_t ly = (int16_t)(gy + (gh * r) / 3.0f);
-      _canvas.writeFastHLine((int16_t)gx, ly, (int16_t)gw, th.cardSubtle);
-    }
-
-    const float tSpan = fmaxf(10.0f, (float)(tMax - tMin)); // almeno 1.0 °C
-    const float hSpan = fmaxf(10.0f, (float)(hMax - hMin)); // almeno 10 %
-    const float stepX = gw / (float)(hist.count - 1);
-
-    float prevX = gx, prevTY = gy, prevHY = gy;
-    for (uint8_t i = 0; i < hist.count; i++) {
-      const uint8_t idx = (uint8_t)((startIdx + i) % History24h::CAPACITY);
-      const float x  = gx + stepX * (float)i;
-      const float ty = gy + gh - ((float)(hist.tempX10[idx] - tMin) / tSpan) * (gh - 8.0f) - 4.0f;
-      const float hy = gy + gh - ((float)(hist.hum[idx] - hMin) / hSpan) * (gh - 8.0f) - 4.0f;
-      if (i > 0) {
-        _canvas.drawCapsuleAA(prevX, prevHY, x, hy, 1.2f, th.okColor);
-        _canvas.drawCapsuleAA(prevX, prevTY, x, ty, 1.5f, th.accent);
-      }
-      prevX = x;
-      prevTY = ty;
-      prevHY = hy;
-    }
-  }
-
-  _canvas.drawCard(16, 196, 288, 34, 17.0f, th.accent, th.accent, th.shadow);
-  _canvas.drawFittedText("< CLICK PER TORNARE AL MENU", 16, 196, 288, 34,
-                         &FreeSansBold9pt7b, &FreeSans9pt7b, th.bg, 10);
 }
 
 // ==========================================
@@ -810,51 +923,61 @@ void UiRenderer::drawSubBreath(const UiTheme& th, const UiState& st) {
 }
 
 // ==========================================
-// SUB 6: IMPOSTAZIONI RAPIDE
+// SUB 8: IMPOSTAZIONI RAPIDE (7 VOCI SCROLLABILI)
 // ==========================================
 void UiRenderer::drawSubSettings(const UiTheme& th, const UiState& st) {
-  drawHeaderTitle(th, "< IMPOSTAZIONI");
+  drawHeaderTitle(th, st.subEditing ? "< IMPOSTAZ. (RUOTA)" : "< IMPOSTAZIONI");
 
-  static constexpr uint8_t ITEM_COUNT = 5;
+  static constexpr uint8_t ITEM_COUNT = 7;
   const char* names[ITEM_COUNT] = {
     "Tema Display",
     "Buzzer Audio",
+    "Suono Sveglia",
+    "Auto-Sleep",
     "Luminosita",
     "Rotazione",
     "Torna al Menu"
   };
+  const char* scrVal = (st.screenTimeout < SCR_TO_COUNT)
+                           ? SCREEN_TIMEOUT_NAMES[st.screenTimeout]
+                           : SCREEN_TIMEOUT_NAMES[SCR_TO_1M];
   const char* vals[ITEM_COUNT] = {
     st.darkMode ? "Scuro" : "Chiaro",
     st.buzzerEnabled ? "ON" : "OFF",
+    BuzzerAudio::toneShortName(st.buzzerTone),
+    scrVal,
     st.autoBrightness ? "Auto" : "Man.",
     (st.tftRotation == 3) ? "Cap 3" : "Std 1",
     "<"
   };
 
   uint8_t topIdx = 0;
-  if (st.subCursor >= 4) topIdx = st.subCursor - 3;
+  if (st.subCursor >= 4) topIdx = (uint8_t)(st.subCursor - 3);
+  if (topIdx > ITEM_COUNT - 4) topIdx = ITEM_COUNT - 4;
 
   for (uint8_t row = 0; row < 4; row++) {
-    const uint8_t idx = topIdx + row;
+    const uint8_t idx = (uint8_t)(topIdx + row);
     if (idx >= ITEM_COUNT) break;
     const int16_t y = 40 + (int16_t)row * 48;
     const bool sel = (st.subCursor == idx);
+    const bool editingRow = (sel && st.subEditing);
 
     _canvas.drawCard(16, y, 288, 42, 14.0f,
                      sel ? th.accentSoft : th.card,
                      sel ? th.accent : th.cardBorder, th.shadow);
     if (sel) {
-      _canvas.drawRoundRectAA(17.0f, (float)y + 1.0f, 286.0f, 40.0f, 13.5f, 1.8f, th.accent);
+      _canvas.drawRoundRectAA(17.0f, (float)y + 1.0f, 286.0f, 40.0f, 13.5f,
+                              editingRow ? 2.4f : 1.8f, th.accent);
     }
 
-    _canvas.drawLeftTextInBox(names[idx], 30, y, 165, 42, &FreeSans9pt7b,
+    _canvas.drawLeftTextInBox(names[idx], 30, y, 162, 42, &FreeSans9pt7b,
                               sel ? th.accent : th.textPrimary);
 
-    _canvas.fillRoundRectAA(204.0f, (float)(y + 8), 88.0f, 26.0f, 13.0f,
-                            sel ? th.accent : th.cardSubtle);
-    _canvas.drawFittedText(vals[idx], 204, y + 8, 88, 26,
-                           &FreeSans9pt7b, nullptr,
-                           sel ? th.bg : th.textPrimary, 4);
+    const uint16_t pillBg  = editingRow ? th.okColor : (sel ? th.accent : th.cardSubtle);
+    const uint16_t pillTxt = (editingRow || sel) ? th.bg : th.textPrimary;
+    _canvas.fillRoundRectAA(198.0f, (float)(y + 8), 94.0f, 26.0f, 13.0f, pillBg);
+    _canvas.drawFittedText(vals[idx], 198, y + 8, 94, 26,
+                           &FreeSans9pt7b, nullptr, pillTxt, 4);
   }
 }
 
@@ -984,9 +1107,9 @@ void UiRenderer::drawSubWebInfo(const UiTheme& th, const UiState& st) {
 }
 
 // ==========================================
-// RENDER COMPLETO & DELTA (ZERO FLICKER)
+// RENDER COMPLETO & DELTA (ZERO FLICKER + BANNER SEMPRE IN PRIMO PIANO)
 // ==========================================
-void UiRenderer::renderFull(Adafruit_SPITFT& tft, const UiState& st, const History24h& hist) {
+void UiRenderer::renderFull(Adafruit_SPITFT& tft, const UiState& st) {
   const UiTheme& th = themeFor(st.darkMode);
   _canvas.fillScreen(th.bg);
 
@@ -994,10 +1117,11 @@ void UiRenderer::renderFull(Adafruit_SPITFT& tft, const UiState& st, const Histo
 
   if (st.subPage != SUB_NONE) {
     switch (st.subPage) {
-      case SUB_LED:      drawSubLed(th, st); break;
-      case SUB_ALARM:    drawSubAlarm(th, st); break;
-      case SUB_WEATHER:  drawSubWeather(th, st); break;
-      case SUB_GRAPH:    drawSubGraph(th, st, hist); break;
+      case SUB_LED:       drawSubLed(th, st); break;
+      case SUB_ALARM:     drawSubAlarm(th, st); break;
+      case SUB_TIMER:     drawSubTimer(th, st); break;
+      case SUB_STOPWATCH: drawSubStopwatch(th, st); break;
+      case SUB_WEATHER:   drawSubWeather(th, st); break;
       case SUB_BREATH:    drawSubBreath(th, st); break;
       case SUB_SPEEDTEST: drawSubSpeedtest(th, st); break;
       case SUB_SETTINGS:  drawSubSettings(th, st); break;
@@ -1026,28 +1150,33 @@ void UiRenderer::renderFull(Adafruit_SPITFT& tft, const UiState& st, const Histo
       const uint8_t baseIdx = menuPage * 4;
       for (uint8_t i = 0; i < 4; i++) {
         const uint8_t idx = baseIdx + i;
-        drawMenuTile(th, idx, idx == st.menuCursor, st);
+        if (idx < MENU_ITEM_COUNT) {
+          drawMenuTile(th, idx, idx == st.menuCursor, st);
+        }
       }
     }
   }
 
-  if (st.alarmRinging) {
-    drawAlarmBanner(th);
+  // Banner sveglia/timer disegnato SEMPRE per ultimo (primo piano garantito)
+  if (st.alarmRinging || st.timerRinging) {
+    drawAlertBanner(th, st);
   }
 
   _canvas.pushFull(tft);
 }
 
-void UiRenderer::renderDelta(Adafruit_SPITFT& tft, const UiState& prev,
-                             const UiState& curr, const History24h& hist) {
-  // Cambio pagina, sottopagina, tema o stato sveglia che suona -> full render pulito
+void UiRenderer::renderDelta(Adafruit_SPITFT& tft, const UiState& prev, const UiState& curr) {
+  // Cambio pagina, sottopagina, tema o stato sveglia/timer che suona -> full render pulito senza artefatti
   if (prev.page != curr.page || prev.subPage != curr.subPage ||
-      prev.darkMode != curr.darkMode || prev.alarmRinging != curr.alarmRinging) {
-    renderFull(tft, curr, hist);
+      prev.darkMode != curr.darkMode ||
+      prev.alarmRinging != curr.alarmRinging ||
+      prev.timerRinging != curr.timerRinging) {
+    renderFull(tft, curr);
     return;
   }
 
   const UiTheme& th = themeFor(curr.darkMode);
+  const bool alertActive = curr.alarmRinging || curr.timerRinging;
 
   if (prev.wifiConnected != curr.wifiConnected || prev.apMode != curr.apMode) {
     drawWifiBadge(th, curr.wifiConnected, curr.apMode);
@@ -1074,6 +1203,32 @@ void UiRenderer::renderDelta(Adafruit_SPITFT& tft, const UiState& prev,
                 (prev.alarmHour != curr.alarmHour) ||
                 (prev.alarmMinute != curr.alarmMinute);
         break;
+      case SUB_TIMER:
+        if (prev.subCursor != curr.subCursor ||
+            prev.subEditing != curr.subEditing ||
+            prev.timerRunning != curr.timerRunning) {
+          renderFull(tft, curr);
+          return;
+        }
+        if (prev.timerSecLeft != curr.timerSecLeft ||
+            prev.timerTotalSec != curr.timerTotalSec) {
+          drawSubTimerCardOnly(th, curr);
+          _canvas.pushRect(tft, 14, 38, 292, 114);
+        }
+        return;
+      case SUB_STOPWATCH:
+        if (prev.subCursor != curr.subCursor ||
+            prev.swRunning != curr.swRunning) {
+          renderFull(tft, curr);
+          return;
+        }
+        if ((prev.swElapsedMs / 100UL) != (curr.swElapsedMs / 100UL) ||
+            prev.swLapCount != curr.swLapCount ||
+            prev.swLapMs != curr.swLapMs) {
+          drawSubStopwatchCardOnly(th, curr);
+          _canvas.pushRect(tft, 14, 38, 292, 120);
+        }
+        return;
       case SUB_WEATHER:
         dirty = (prev.subCursor != curr.subCursor) ||
                 (prev.weather.valid != curr.weather.valid) ||
@@ -1082,14 +1237,9 @@ void UiRenderer::renderDelta(Adafruit_SPITFT& tft, const UiState& prev,
                 (fabsf(prev.weather.tempCurrent - curr.weather.tempCurrent) >= 0.05f) ||
                 (strcmp(prev.weatherCity, curr.weatherCity) != 0);
         break;
-      case SUB_GRAPH:
-        dirty = (prev.sensorValid != curr.sensorValid) ||
-                (prev.historyCount != curr.historyCount) ||
-                (fabsf(prev.tempC - curr.tempC) >= 0.05f);
-        break;
       case SUB_BREATH:
         if (prev.breathRunning != curr.breathRunning) {
-          renderFull(tft, curr, hist);
+          renderFull(tft, curr);
           return;
         }
         if (prev.breathStep != curr.breathStep ||
@@ -1101,7 +1251,10 @@ void UiRenderer::renderDelta(Adafruit_SPITFT& tft, const UiState& prev,
         return;
       case SUB_SETTINGS:
         dirty = (prev.subCursor != curr.subCursor) ||
+                (prev.subEditing != curr.subEditing) ||
                 (prev.buzzerEnabled != curr.buzzerEnabled) ||
+                (prev.buzzerTone != curr.buzzerTone) ||
+                (prev.screenTimeout != curr.screenTimeout) ||
                 (prev.autoBrightness != curr.autoBrightness) ||
                 (prev.tftRotation != curr.tftRotation);
         break;
@@ -1121,12 +1274,12 @@ void UiRenderer::renderDelta(Adafruit_SPITFT& tft, const UiState& prev,
         break;
     }
     if (dirty) {
-      renderFull(tft, curr, hist);
+      renderFull(tft, curr);
     }
     return;
   }
 
-  // 4 Schermate principali: delta parziali per card (zero flicker)
+  // 4 Schermate principali: delta parziali per card (banner sempre protetto in primo piano)
   if (curr.page == PAGE_CLOCK) {
     const bool dateChanged = (prev.hasValidTime != curr.hasValidTime) ||
                              (prev.wday != curr.wday) ||
@@ -1145,13 +1298,21 @@ void UiRenderer::renderDelta(Adafruit_SPITFT& tft, const UiState& prev,
       _canvas.pushRect(tft, CLK_CARD_X, CLK_CARD_Y, CLK_CARD_W, CLK_CARD_H);
     }
 
+    // Se il banner sveglia/timer è attivo, ridisegna il banner sopra prima del pushRect
+    // così il box TEMP/UMIDITA (y=154..216) non taglia mai il banner (y=192..234)
     if (prev.sensorValid != curr.sensorValid || fabsf(prev.tempC - curr.tempC) >= 0.05f) {
       drawClockTempCard(th, curr);
+      if (alertActive) {
+        drawAlertBanner(th, curr);
+      }
       _canvas.pushRect(tft, CLK_TEMP_X, CLK_SUB_Y, CLK_SUB_W, CLK_SUB_H);
     }
 
     if (prev.sensorValid != curr.sensorValid || (int)roundf(prev.humPct) != (int)roundf(curr.humPct)) {
       drawClockHumCard(th, curr);
+      if (alertActive) {
+        drawAlertBanner(th, curr);
+      }
       _canvas.pushRect(tft, CLK_HUM_X, CLK_SUB_Y, CLK_SUB_W, CLK_SUB_H);
     }
   } else if (curr.page == PAGE_POMODORO) {
@@ -1164,6 +1325,9 @@ void UiRenderer::renderDelta(Adafruit_SPITFT& tft, const UiState& prev,
     }
     if (prev.pomoRunning != curr.pomoRunning || prev.pomoEditMode != curr.pomoEditMode) {
       drawPomodoroPill(th, curr);
+      if (alertActive) {
+        drawAlertBanner(th, curr);
+      }
       _canvas.pushRect(tft, POMO_PILL_X, POMO_PILL_Y, POMO_PILL_W, POMO_PILL_H);
     }
   } else if (curr.page == PAGE_CLIMATE) {
@@ -1175,6 +1339,9 @@ void UiRenderer::renderDelta(Adafruit_SPITFT& tft, const UiState& prev,
       drawClimateHumCard(th, curr);
       _canvas.pushRect(tft, CLM_HUM_X, CLM_CARD_Y, CLM_CARD_W, CLM_CARD_H);
       drawClimateComfortPill(th, curr);
+      if (alertActive) {
+        drawAlertBanner(th, curr);
+      }
       _canvas.pushRect(tft, CLM_PILL_X, CLM_PILL_Y, CLM_PILL_W, CLM_PILL_H);
     }
   } else if (curr.page == PAGE_MENU) {
@@ -1184,10 +1351,16 @@ void UiRenderer::renderDelta(Adafruit_SPITFT& tft, const UiState& prev,
       if (oldPage != newPage) {
         drawMenuHeader(th, newPage);
         _canvas.pushRect(tft, HDR_TITLE_X, HDR_TITLE_Y, HDR_TITLE_W, HDR_TITLE_H);
+        _canvas.fillRect(MENU_X0 - 2, MENU_Y0 - 2, 292, 176, th.bg);
         const uint8_t baseIdx = newPage * 4;
         for (uint8_t i = 0; i < 4; i++) {
           const uint8_t idx = baseIdx + i;
-          drawMenuTile(th, idx, idx == curr.menuCursor, curr);
+          if (idx < MENU_ITEM_COUNT) {
+            drawMenuTile(th, idx, idx == curr.menuCursor, curr);
+          }
+        }
+        if (alertActive) {
+          drawAlertBanner(th, curr);
         }
         _canvas.pushRect(tft, MENU_X0 - 2, MENU_Y0 - 2, 292, 176);
       } else {
@@ -1195,6 +1368,9 @@ void UiRenderer::renderDelta(Adafruit_SPITFT& tft, const UiState& prev,
         const uint8_t newIdx = curr.menuCursor;
         drawMenuTile(th, oldIdx, false, curr);
         drawMenuTile(th, newIdx, true, curr);
+        if (alertActive) {
+          drawAlertBanner(th, curr);
+        }
 
         auto pushTile = [&](uint8_t idx) {
           const uint8_t loc = idx % 4;
@@ -1204,6 +1380,23 @@ void UiRenderer::renderDelta(Adafruit_SPITFT& tft, const UiState& prev,
         };
         pushTile(oldIdx);
         pushTile(newIdx);
+      }
+    } else if (curr.menuCursor < 4 &&
+               ((prev.timerSecLeft != curr.timerSecLeft) ||
+                ((prev.swElapsedMs / 1000UL) != (curr.swElapsedMs / 1000UL)))) {
+      // Aggiorna in tempo reale i badge di Timer / Cronometro su Pag 1/3 del menu
+      if (prev.timerSecLeft != curr.timerSecLeft) {
+        drawMenuTile(th, 2, curr.menuCursor == 2, curr);
+        if (alertActive) drawAlertBanner(th, curr);
+        _canvas.pushRect(tft, MENU_X0 - 2, MENU_Y0 + MENU_TILE_H + MENU_GAP_Y - 2,
+                         MENU_TILE_W + 4, MENU_TILE_H + 6);
+      }
+      if ((prev.swElapsedMs / 1000UL) != (curr.swElapsedMs / 1000UL)) {
+        drawMenuTile(th, 3, curr.menuCursor == 3, curr);
+        if (alertActive) drawAlertBanner(th, curr);
+        _canvas.pushRect(tft, MENU_X0 + MENU_TILE_W + MENU_GAP_X - 2,
+                         MENU_Y0 + MENU_TILE_H + MENU_GAP_Y - 2,
+                         MENU_TILE_W + 4, MENU_TILE_H + 6);
       }
     }
   }

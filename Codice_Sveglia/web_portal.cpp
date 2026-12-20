@@ -91,7 +91,7 @@ input[type=checkbox]{width:20px;height:20px;accent-color:var(--acc)}
 
 <div class="card">
   <h2>Luci LED, Wind-Down &amp; Notte</h2>
-  <div class="row"><label>Preset</label>
+  <div class="row"><label>Preset (13 LED)</label>
     <select id="ledPreset" style="max-width:190px">
       <option value="0">Caldo Braun</option>
       <option value="1">Focus Arancio</option>
@@ -99,11 +99,18 @@ input[type=checkbox]{width:20px;height:20px;accent-color:var(--acc)}
       <option value="3">Arcobaleno</option>
       <option value="4">Custom Web</option>
       <option value="5">Spento</option>
+      <option value="6">Respiro</option>
+      <option value="7">Cometa</option>
+      <option value="8">Camino</option>
+      <option value="9">Aurora</option>
+      <option value="10">Tramonto</option>
+      <option value="11">Scintillio</option>
+      <option value="12">Onda Colore</option>
     </select>
   </div>
   <div class="row"><label>Colore Custom</label><input type="color" id="ledColor" value="#FFAF50"></div>
-  <div class="row"><label>Luminosità LED (<span id="ledBriVal">70</span>)</label></div>
-  <div class="row"><input type="range" id="ledBri" min="5" max="255" value="70" oninput="ledBriVal.textContent=this.value"></div>
+  <div class="row"><label>Luminosità LED (<span id="ledBriVal">70</span>/180)</label></div>
+  <div class="row"><input type="range" id="ledBri" min="5" max="180" value="70" oninput="ledBriVal.textContent=this.value"></div>
   <div class="row"><label>Modalità Notte (LED + Suoni OFF)</label><input type="checkbox" id="nightEn"></div>
   <div class="row"><label>Tramonto Wind-Down (30m prima)</label><input type="checkbox" id="windDownEn"></div>
   <div class="grid2">
@@ -141,6 +148,26 @@ input[type=checkbox]{width:20px;height:20px;accent-color:var(--acc)}
   <h2>Sistema &amp; Display</h2>
   <div class="row"><label>Tema Scuro</label><input type="checkbox" id="darkMode"></div>
   <div class="row"><label>Buzzer Attivo</label><input type="checkbox" id="buzzerEn"></div>
+  <div class="row"><label>Suono Sveglia</label>
+    <select id="buzzerTone" style="max-width:170px">
+      <option value="0">Classico</option>
+      <option value="1">Doppio Beep</option>
+      <option value="2">Sveglia Digital</option>
+      <option value="3">Crescente</option>
+      <option value="4">Dolce Melodia</option>
+      <option value="5">Sirena</option>
+    </select>
+  </div>
+  <div class="row"><label>Auto-Sleep Schermo</label>
+    <select id="scrTimeout" style="max-width:140px">
+      <option value="0">30s</option>
+      <option value="1">1 min</option>
+      <option value="2">2 min</option>
+      <option value="3">5 min</option>
+      <option value="4">10 min</option>
+      <option value="5">Mai</option>
+    </select>
+  </div>
   <div class="row"><label>Luminosità Auto (LDR)</label><input type="checkbox" id="autoBri"></div>
   <div class="row"><label>Luminosità Manuale (<span id="manBriVal">190</span>)</label></div>
   <div class="row"><input type="range" id="manBri" min="25" max="255" value="190" oninput="manBriVal.textContent=this.value"></div>
@@ -234,6 +261,8 @@ async function poll(){
       $('whAlarm').checked=!!c.whAlarm;
       $('darkMode').checked=c.darkMode;
       $('buzzerEn').checked=c.buzzerEn;
+      $('buzzerTone').value=c.buzzerTone||0;
+      $('scrTimeout').value=(c.scrTimeout!==undefined)?c.scrTimeout:1;
       $('autoBri').checked=c.autoBri;
       $('manBri').value=c.manBri; $('manBriVal').textContent=c.manBri;
       $('tftRot').value=c.tftRot;
@@ -265,6 +294,8 @@ async function saveSettings(){
     whAlarm:$('whAlarm').checked,
     darkMode:$('darkMode').checked,
     buzzerEn:$('buzzerEn').checked,
+    buzzerTone:Number($('buzzerTone').value),
+    scrTimeout:Number($('scrTimeout').value),
     autoBri:$('autoBri').checked,
     manBri:Number($('manBri').value),
     tftRot:Number($('tftRot').value),
@@ -449,6 +480,8 @@ void WebPortal::handleApiStatus() {
   JsonObject c = doc["cfg"].to<JsonObject>();
   c["darkMode"]    = _cfg->darkMode;
   c["buzzerEn"]    = _cfg->buzzerEnabled;
+  c["buzzerTone"]  = _cfg->buzzerTone;
+  c["scrTimeout"]  = _cfg->screenTimeout;
   c["autoBri"]     = _cfg->autoBrightness;
   c["manBri"]      = _cfg->manualBrightness;
   c["tftRot"]      = _cfg->tftRotation;
@@ -474,7 +507,7 @@ void WebPortal::handleApiStatus() {
   c["whAlarm"]     = _cfg->whAlarmStart;
   c["wifiSsid"]    = _cfg->wifiSsid;
 
-  static char out[1408];
+  static char out[1600];
   serializeJson(doc, out, sizeof(out));
   _server.send(200, "application/json", out);
 }
@@ -498,6 +531,14 @@ void WebPortal::handleApiSettings() {
 
   if (doc["darkMode"].is<bool>())   _cfg->darkMode = doc["darkMode"].as<bool>();
   if (doc["buzzerEn"].is<bool>())   _cfg->buzzerEnabled = doc["buzzerEn"].as<bool>();
+  if (doc["buzzerTone"].is<int>()) {
+    const int bt = doc["buzzerTone"].as<int>();
+    if (bt >= 0 && bt < BUZZ_TONE_COUNT) _cfg->buzzerTone = (uint8_t)bt;
+  }
+  if (doc["scrTimeout"].is<int>()) {
+    const int st = doc["scrTimeout"].as<int>();
+    if (st >= 0 && st < SCR_TO_COUNT) _cfg->screenTimeout = (uint8_t)st;
+  }
   if (doc["autoBri"].is<bool>())    _cfg->autoBrightness = doc["autoBri"].as<bool>();
   if (doc["manBri"].is<int>())      _cfg->manualBrightness = (uint8_t)constrain(doc["manBri"].as<int>(), 20, 255);
 
@@ -513,7 +554,7 @@ void WebPortal::handleApiSettings() {
     const int p = doc["ledPreset"].as<int>();
     if (p >= 0 && p < LED_PRESET_COUNT) _cfg->ledPreset = (uint8_t)p;
   }
-  if (doc["ledBri"].is<int>()) _cfg->ledBrightness = (uint8_t)constrain(doc["ledBri"].as<int>(), 5, 255);
+  if (doc["ledBri"].is<int>()) _cfg->ledBrightness = (uint8_t)constrain(doc["ledBri"].as<int>(), 5, LED_MAX_SAFE_BRIGHTNESS);
   if (doc["ledR"].is<int>())   _cfg->ledCustomR = (uint8_t)constrain(doc["ledR"].as<int>(), 0, 255);
   if (doc["ledG"].is<int>())   _cfg->ledCustomG = (uint8_t)constrain(doc["ledG"].as<int>(), 0, 255);
   if (doc["ledB"].is<int>())   _cfg->ledCustomB = (uint8_t)constrain(doc["ledB"].as<int>(), 0, 255);
@@ -647,7 +688,7 @@ void WebPortal::handleApiBackup() {
     _server.send(500, "application/json", "{\"err\":\"no_cfg\"}");
     return;
   }
-  static char out[1280];
+  static char out[1408];
   ConfigManager::exportBackupJson(*_cfg, out, sizeof(out));
   _server.sendHeader("Content-Disposition", "attachment; filename=\"deskclock_config.json\"");
   _server.send(200, "application/json", out);

@@ -770,20 +770,28 @@ void AACanvas::drawWeatherIconAA(float cx, float cy, float size, WeatherIcon ico
   }
 }
 
-void AACanvas::drawGraphIconAA(float cx, float cy, float size, uint16_t color) {
+void AACanvas::drawTimerIconAA(float cx, float cy, float size, uint16_t color) {
+  // Clessidra minimal anti-aliased
   const float r = fmaxf(1.1f, size * 0.065f);
-  const float x0 = cx - size * 0.38f;
-  const float x1 = cx - size * 0.12f;
-  const float x2 = cx + size * 0.12f;
-  const float x3 = cx + size * 0.38f;
-  const float y0 = cy + size * 0.24f;
-  const float y1 = cy - size * 0.04f;
-  const float y2 = cy + size * 0.10f;
-  const float y3 = cy - size * 0.28f;
-  drawCapsuleAA(x0, y0, x1, y1, r, color);
-  drawCapsuleAA(x1, y1, x2, y2, r, color);
-  drawCapsuleAA(x2, y2, x3, y3, r, color);
-  fillCircleAA(x3, y3, r * 1.5f, color);
+  const float hw = size * 0.30f;
+  const float hh = size * 0.38f;
+  drawCapsuleAA(cx - hw, cy - hh, cx + hw, cy - hh, r, color);
+  drawCapsuleAA(cx - hw, cy + hh, cx + hw, cy + hh, r, color);
+  drawCapsuleAA(cx - hw * 0.85f, cy - hh, cx + hw * 0.85f, cy + hh, r * 0.9f, color);
+  drawCapsuleAA(cx + hw * 0.85f, cy - hh, cx - hw * 0.85f, cy + hh, r * 0.9f, color);
+}
+
+void AACanvas::drawStopwatchIconAA(float cx, float cy, float size, uint16_t color) {
+  // Cronometro minimal con tasto superiore e lancetta
+  const float t = fmaxf(1.6f, size * 0.09f);
+  const float r = size * 0.33f;
+  const float cY = cy + size * 0.06f;
+  drawCircleAA(cx, cY, r, t, color);
+  drawCapsuleAA(cx - size * 0.14f, cY - r - size * 0.14f,
+                cx + size * 0.14f, cY - r - size * 0.14f, t * 0.55f, color);
+  drawCapsuleAA(cx, cY - r - size * 0.12f, cx, cY - r, t * 0.48f, color);
+  drawCapsuleAA(cx, cY, cx + r * 0.52f, cY - r * 0.42f, t * 0.50f, color);
+  fillCircleAA(cx, cY, t * 0.72f, color);
 }
 
 void AACanvas::drawGearIconAA(float cx, float cy, float size, uint16_t color) {

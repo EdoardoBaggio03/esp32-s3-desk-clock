@@ -15,8 +15,8 @@ public:
   bool isReady() const { return _canvas.isReady(); }
 
   void drawSplash(Adafruit_SPITFT& tft, bool darkMode, const char* subtitle);
-  void renderFull(Adafruit_SPITFT& tft, const UiState& st, const History24h& hist);
-  void renderDelta(Adafruit_SPITFT& tft, const UiState& prev, const UiState& curr, const History24h& hist);
+  void renderFull(Adafruit_SPITFT& tft, const UiState& st);
+  void renderDelta(Adafruit_SPITFT& tft, const UiState& prev, const UiState& curr);
 
 private:
   AACanvas _canvas;
@@ -29,7 +29,7 @@ private:
   void drawHeaderTitle(const UiTheme& th, const char* title);
   void drawWifiBadge(const UiTheme& th, bool connected, bool apMode);
   void drawPageDots(const UiTheme& th, Page activePage);
-  void drawAlarmBanner(const UiTheme& th);
+  void drawAlertBanner(const UiTheme& th, const UiState& st);
 
   void drawTempValueCentered(const UiTheme& th, float tempC, bool valid,
                              int16_t boxX, int16_t boxY, int16_t boxW, int16_t boxH,
@@ -50,15 +50,18 @@ private:
   void drawClimateHumCard(const UiTheme& th, const UiState& st);
   void drawClimateComfortPill(const UiTheme& th, const UiState& st);
 
-  // Pagina 4: Menu 2x2 su 2 pagine (8 app)
+  // Pagina 4: Menu 2x2 su 3 pagine (9 app)
   void drawMenuHeader(const UiTheme& th, uint8_t menuPage);
   void drawMenuTile(const UiTheme& th, uint8_t idx, bool selected, const UiState& st);
 
   // Pagine Secondarie
   void drawSubLed(const UiTheme& th, const UiState& st);
   void drawSubAlarm(const UiTheme& th, const UiState& st);
+  void drawSubTimerCardOnly(const UiTheme& th, const UiState& st);
+  void drawSubTimer(const UiTheme& th, const UiState& st);
+  void drawSubStopwatchCardOnly(const UiTheme& th, const UiState& st);
+  void drawSubStopwatch(const UiTheme& th, const UiState& st);
   void drawSubWeather(const UiTheme& th, const UiState& st);
-  void drawSubGraph(const UiTheme& th, const UiState& st, const History24h& hist);
   void drawSubBreath(const UiTheme& th, const UiState& st);
   void drawSubBreathCardOnly(const UiTheme& th, const UiState& st);
   void drawSubSettings(const UiTheme& th, const UiState& st);

@@ -14,36 +14,21 @@ enum Page : uint8_t {
   PAGE_COUNT = 4
 };
 
-// Mappatura 1:1 con le 8 voci consumer del Menu 2x2 (menuCursor + 1)
+// Mappatura 1:1 con le 9 voci del Menu 2x2 su 3 pagine (menuCursor + 1)
 enum SubPage : uint8_t {
-  SUB_NONE = 0,
-  SUB_LED = 1,        // Menu 0 (Pag 1/2) - Luci LED (14 WS2812B)
-  SUB_ALARM = 2,      // Menu 1 (Pag 1/2) - Sveglia Alba
-  SUB_WEATHER = 3,    // Menu 2 (Pag 1/2) - Meteo Open-Meteo
-  SUB_GRAPH = 4,      // Menu 3 (Pag 1/2) - Grafico Clima 24h
-  SUB_BREATH = 5,     // Menu 4 (Pag 2/2) - Box Breathing 4-4-4-4
-  SUB_SPEEDTEST = 6,  // Menu 5 (Pag 2/2) - Speedtest Rete
-  SUB_SETTINGS = 7,   // Menu 6 (Pag 2/2) - Opzioni Rapide
-  SUB_WEBINFO = 8     // Menu 7 (Pag 2/2) - WebApp & QR
+  SUB_NONE      = 0,
+  SUB_LED       = 1,  // Menu 0 (Pag 1/3) - Luci LED (13 WS2812B)
+  SUB_ALARM     = 2,  // Menu 1 (Pag 1/3) - Sveglia Alba
+  SUB_TIMER     = 3,  // Menu 2 (Pag 1/3) - Timer Conto alla Rovescia
+  SUB_STOPWATCH = 4,  // Menu 3 (Pag 1/3) - Cronometro
+  SUB_WEATHER   = 5,  // Menu 4 (Pag 2/3) - Meteo Open-Meteo
+  SUB_BREATH    = 6,  // Menu 5 (Pag 2/3) - Box Breathing 4-4-4-4
+  SUB_SPEEDTEST = 7,  // Menu 6 (Pag 2/3) - Speedtest Rete
+  SUB_SETTINGS  = 8,  // Menu 7 (Pag 2/3) - Opzioni & Impostazioni
+  SUB_WEBINFO   = 9   // Menu 8 (Pag 3/3) - WebApp & QR
 };
 
-struct History24h {
-  static constexpr uint8_t CAPACITY = 96; // 96 campioni = 24h (1 ogni 15 min)
-  int16_t tempX10[CAPACITY];
-  uint8_t hum[CAPACITY];
-  uint8_t head;
-  uint8_t count;
-
-  void push(float tempC, float humPct) {
-    tempX10[head] = (int16_t)(tempC * 10.0f + (tempC >= 0.0f ? 0.5f : -0.5f));
-    int h = (int)(humPct + 0.5f);
-    if (h < 0) h = 0;
-    if (h > 100) h = 100;
-    hum[head] = (uint8_t)h;
-    head = (uint8_t)((head + 1) % CAPACITY);
-    if (count < CAPACITY) count++;
-  }
-};
+static constexpr uint8_t MENU_ITEM_COUNT = 9;
 
 struct UiTheme {
   uint16_t bg;
@@ -96,7 +81,7 @@ struct UiState {
   // Navigazione
   Page page;
   SubPage subPage;
-  uint8_t menuCursor;     // 0..7 nel Menu 2x2 su 2 pagine (0..3 pag 1, 4..7 pag 2)
+  uint8_t menuCursor;     // 0..8 nel Menu 2x2 su 3 pagine
   uint8_t subCursor;      // cursore interno alla pagina secondaria
   bool subEditing;        // true quando la rotazione modifica il valore del campo attivo
 
@@ -114,7 +99,7 @@ struct UiState {
   uint8_t mday;
   uint8_t mon;
 
-  // Sensori locali
+  // Sensori locali (DHT22)
   float tempC;
   float humPct;
   bool sensorValid;
@@ -124,6 +109,20 @@ struct UiState {
   int pomoSecondsLeft;
   bool pomoRunning;
   bool pomoEditMode;
+
+  // Timer conto alla rovescia (attivo anche in background)
+  uint8_t timerSetMin;    // 0..99
+  uint8_t timerSetSec;    // 0..59
+  uint32_t timerTotalSec; // durata iniziale per barra progresso
+  uint32_t timerSecLeft;  // secondi rimanenti
+  bool timerRunning;
+  bool timerRinging;
+
+  // Cronometro (attivo anche in background)
+  bool swRunning;
+  uint32_t swElapsedMs;
+  uint32_t swLapMs;
+  uint8_t swLapCount;
 
   // Sveglia & Routine serale
   bool alarmRinging;
@@ -139,11 +138,12 @@ struct UiState {
   // Meteo Open-Meteo & Speedtest
   WeatherData weather;
   SpeedtestData speedtest;
-  uint8_t historyCount;
 
   // Configurazione salvata (specchio per UI)
   bool darkMode;
   bool buzzerEnabled;
+  uint8_t buzzerTone;
+  uint8_t screenTimeout;
   bool autoBrightness;
   uint8_t tftRotation;
   uint8_t ledPreset;
