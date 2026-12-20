@@ -3,11 +3,10 @@
 #include <HTTPClient.h>
 #include <WiFi.h>
 #include <WiFiClient.h>
-#include <WiFiClientSecure.h>
 #include <stdio.h>
 #include <string.h>
 
-// Buffer statico in DRAM (0 byte sullo stack del task FreeRTOS!)
+// Buffer statico piccolo in DRAM (1024 byte, 0 byte sullo stack del task FreeRTOS)
 static uint8_t s_dlChunkBuf[1024];
 
 SpeedtestService::SpeedtestService()
@@ -54,6 +53,17 @@ bool SpeedtestService::start(bool wifiConnected) {
     _data.downloadMbps = 0.0f;
     _data.rssiDbm = 0;
     strncpy(_data.statusMsg, "Wi-Fi offline", sizeof(_data.statusMsg) - 1);
+    _data.statusMsg[sizeof(_data.statusMsg) - 1] = '\0';
+    portEXIT_CRITICAL(&_mux);
+    return false;
+  }
+
+  if (ESP.getFreeHeap() < MIN_FREE_HEAP) {
+    portENTER_CRITICAL(&_mux);
+    _data.phase = ST_ERROR;
+    _data.progressPct = 0;
+    strncpy(_data.statusMsg, "RAM bassa", sizeof(_data.statusMsg) - 1);
+    _data.statusMsg[sizeof(_data.statusMsg) - 1] = '\0';
     portEXIT_CRITICAL(&_mux);
     return false;
   }
@@ -70,9 +80,10 @@ bool SpeedtestService::start(bool wifiConnected) {
   _data.downloadMbps = 0.0f;
   _data.rssiDbm = (int8_t)WiFi.RSSI();
   strncpy(_data.statusMsg, "Test ping...", sizeof(_data.statusMsg) - 1);
+  _data.statusMsg[sizeof(_data.statusMsg) - 1] = '\0';
   portEXIT_CRITICAL(&_mux);
 
-  // Task eseguito su Core 1 a priorità 1 (cooperativa con loopTask) per non affamare IDLE0/WiFi
+  // Task dedicato su Core 1, priorità 1, stack 8192 byte (HTTP leggero senza TLS)
   BaseType_t ok = xTaskCreatePinnedToCore(
       taskEntry,
       "speedtestTask",
@@ -88,6 +99,7 @@ bool SpeedtestService::start(bool wifiConnected) {
     _running = false;
     _data.phase = ST_ERROR;
     strncpy(_data.statusMsg, "Memoria insuff.", sizeof(_data.statusMsg) - 1);
+    _data.statusMsg[sizeof(_data.statusMsg) - 1] = '\0';
     portEXIT_CRITICAL(&_mux);
     return false;
   }
@@ -102,31 +114,36 @@ void SpeedtestService::taskEntry(void* param) {
   vTaskDelete(nullptr);
 }
 
-// Lettura stream comune con yield periodico anti-Watchdog
+// Lettura non bloccante dello stream HTTP con vTaskDelay(1) anti-Watchdog
 static bool consumeHttpStream(HTTPClient& http, uint32_t targetBytes,
                               uint32_t& outBytes, uint32_t& outMs,
                               void (*onPct)(void*, uint8_t), void* ctx) {
   WiFiClient* stream = http.getStreamPtr();
   if (!stream) return false;
+  stream->setTimeout(1500);
 
   uint32_t totalRead = 0;
   uint8_t lastReportedPct = 20;
-  uint16_t chunksSinceYield = 0;
   const unsigned long tStart = millis();
   unsigned long lastDataMs = tStart;
 
-  while ((http.connected() || stream->available() > 0) && totalRead < targetBytes) {
+  while (totalRead < targetBytes) {
+    if (WiFi.status() != WL_CONNECTED) break;
+
     const unsigned long now = millis();
-    if (now - tStart >= 9000UL || now - lastDataMs >= 3000UL) {
+    if ((now - tStart) >= 8000UL || (now - lastDataMs) >= 2500UL) {
       break;
     }
 
     const int avail = stream->available();
     if (avail > 0) {
-      const size_t toRead = ((size_t)avail > sizeof(s_dlChunkBuf))
-                                ? sizeof(s_dlChunkBuf)
-                                : (size_t)avail;
-      const int n = stream->readBytes(s_dlChunkBuf, toRead);
+      const size_t remaining = (size_t)(targetBytes - totalRead);
+      size_t toRead = (size_t)avail;
+      if (toRead > sizeof(s_dlChunkBuf)) toRead = sizeof(s_dlChunkBuf);
+      if (toRead > remaining) toRead = remaining;
+
+      // stream->read() legge immediatamente i byte già pronti senza bloccare
+      const int n = stream->read(s_dlChunkBuf, toRead);
       if (n > 0) {
         totalRead += (uint32_t)n;
         lastDataMs = now;
@@ -139,120 +156,112 @@ static bool consumeHttpStream(HTTPClient& http, uint32_t targetBytes,
           }
         }
       }
-      // Yield ogni 4 blocchi (~4 KB) per nutrire il Task Watchdog e lasciare fluido il display
-      chunksSinceYield++;
-      if (chunksSinceYield >= 4) {
-        chunksSinceYield = 0;
-        vTaskDelay(1);
-      }
+      // Cede sempre 1 tick al RTOS per nutrire il WDT e mantenere UI e Wi-Fi fluidi
+      vTaskDelay(1);
     } else {
+      if (!http.connected()) break;
       vTaskDelay(pdMS_TO_TICKS(5));
     }
   }
 
   outMs = millis() - tStart;
   outBytes = totalRead;
-  return (totalRead > 8192 && outMs > 0);
+  return (totalRead >= 8192UL && outMs > 0UL);
 }
 
-// Funzioni separate per non allocare WiFiClientSecure sullo stack durante il test HTTP
-static __attribute__((noinline)) bool downloadPlainHttp(uint32_t targetBytes,
-                                                        uint32_t& outBytes, uint32_t& outMs,
-                                                        void (*onPct)(void*, uint8_t), void* ctx) {
-  char url[96];
-  snprintf(url, sizeof(url), "http://speed.cloudflare.com/__down?bytes=%lu",
-           (unsigned long)targetBytes);
+// Download HTTP leggero (zero TLS/mbedTLS, nessuna allocazione pesante)
+static bool downloadPlainHttpUrl(const char* url, uint32_t targetBytes,
+                                 uint32_t& outBytes, uint32_t& outMs,
+                                 void (*onPct)(void*, uint8_t), void* ctx) {
+  if (!url || !url[0] || WiFi.status() != WL_CONNECTED) return false;
 
   WiFiClient plainClient;
+  plainClient.setTimeout(3000);
+
   HTTPClient http;
   http.useHTTP10(true);
-  http.setConnectTimeout(5000);
-  http.setTimeout(7000);
-  // NON seguire redirect HTTP->HTTPS su un WiFiClient non-TLS (causerebbe crash in HTTPClient!)
+  http.setReuse(false);
+  http.setConnectTimeout(4000);
+  http.setTimeout(4000);
+  // Mai seguire redirect HTTP->HTTPS su WiFiClient non-TLS
   http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
 
-  if (!http.begin(plainClient, url)) return false;
-  const int code = http.GET();
-  if (code != HTTP_CODE_OK) {
-    http.end();
-    return false;
-  }
-
-  const bool ok = consumeHttpStream(http, targetBytes, outBytes, outMs, onPct, ctx);
-  http.end();
-  return ok;
-}
-
-static __attribute__((noinline)) bool downloadTlsHttps(uint32_t targetBytes,
-                                                       uint32_t& outBytes, uint32_t& outMs,
-                                                       void (*onPct)(void*, uint8_t), void* ctx) {
-  char url[96];
-  snprintf(url, sizeof(url), "https://speed.cloudflare.com/__down?bytes=%lu",
-           (unsigned long)targetBytes);
-
-  // Allocato su heap per mantenere lo stack del task leggerissimo durante mbedTLS
-  WiFiClientSecure* tlsClient = new WiFiClientSecure();
-  if (!tlsClient) return false;
-  tlsClient->setInsecure();
-
-  HTTPClient http;
-  http.useHTTP10(true);
-  http.setConnectTimeout(6000);
-  http.setTimeout(8000);
-
   bool ok = false;
-  if (http.begin(*tlsClient, url)) {
+  if (http.begin(plainClient, url)) {
     const int code = http.GET();
-    if (code == HTTP_CODE_OK) {
+    if (code == HTTP_CODE_OK || code == HTTP_CODE_PARTIAL_CONTENT) {
       ok = consumeHttpStream(http, targetBytes, outBytes, outMs, onPct, ctx);
     }
     http.end();
   }
-
-  delete tlsClient;
+  plainClient.stop();
   return ok;
 }
 
 void SpeedtestService::runTest() {
-  // 1. Misura Ping (3 connessioni TCP verso 1.1.1.1:80)
+  // 1. Misura Ping tramite connessione TCP diretta a IP 1.1.1.1:80 (zero overhead DNS)
+  const IPAddress pingIp(1, 1, 1, 1);
   uint32_t pingSum = 0;
   uint8_t pingOk = 0;
+
   for (int i = 0; i < 3; i++) {
     if (WiFi.status() != WL_CONNECTED) break;
     WiFiClient c;
+    c.setTimeout(2000);
     const unsigned long t0 = millis();
-    if (c.connect("1.1.1.1", 80, 2500)) {
+    if (c.connect(pingIp, 80, 2000)) {
       const unsigned long dt = millis() - t0;
       pingSum += (uint32_t)dt;
       pingOk++;
       c.stop();
+    } else {
+      c.stop();
     }
     setProgress(ST_PING, (uint8_t)(8 + i * 4), "Test ping...");
-    vTaskDelay(pdMS_TO_TICKS(40));
+    vTaskDelay(pdMS_TO_TICKS(35));
   }
 
   const uint16_t avgPing = (pingOk > 0) ? (uint16_t)(pingSum / pingOk) : 0;
   portENTER_CRITICAL(&_mux);
   _data.pingMs = avgPing;
-  _data.rssiDbm = (int8_t)WiFi.RSSI();
+  _data.rssiDbm = (WiFi.status() == WL_CONNECTED) ? (int8_t)WiFi.RSSI() : 0;
   portEXIT_CRITICAL(&_mux);
 
-  // 2. Misura Download (512 KB da Cloudflare)
+  if (WiFi.status() != WL_CONNECTED) {
+    portENTER_CRITICAL(&_mux);
+    _data.phase = ST_ERROR;
+    _data.progressPct = 0;
+    strncpy(_data.statusMsg, "Wi-Fi disconnesso", sizeof(_data.statusMsg) - 1);
+    _data.statusMsg[sizeof(_data.statusMsg) - 1] = '\0';
+    _running = false;
+    portEXIT_CRITICAL(&_mux);
+    return;
+  }
+
+  // 2. Misura Download su endpoint HTTP leggeri e affidabili (con fallback plain-HTTP)
   setProgress(ST_DOWNLOAD, 20, "Download...");
 
   auto cbPct = [](void* ctx, uint8_t pct) {
     SpeedtestService* s = static_cast<SpeedtestService*>(ctx);
-    s->setProgress(ST_DOWNLOAD, pct, nullptr);
+    if (s) s->setProgress(ST_DOWNLOAD, pct, nullptr);
   };
+
+  char primaryUrl[96];
+  snprintf(primaryUrl, sizeof(primaryUrl),
+           "http://speed.cloudflare.com/__down?bytes=%lu",
+           (unsigned long)TEST_BYTES);
 
   uint32_t gotBytes = 0;
   uint32_t elapsedMs = 0;
-  bool ok = downloadPlainHttp(TEST_BYTES, gotBytes, elapsedMs, cbPct, this);
+  bool ok = downloadPlainHttpUrl(primaryUrl, TEST_BYTES, gotBytes, elapsedMs, cbPct, this);
+
   if (!ok && WiFi.status() == WL_CONNECTED) {
-    vTaskDelay(pdMS_TO_TICKS(50));
+    setProgress(ST_DOWNLOAD, 20, "Server backup...");
+    vTaskDelay(pdMS_TO_TICKS(40));
     gotBytes = 0;
     elapsedMs = 0;
-    ok = downloadTlsHttps(TEST_BYTES, gotBytes, elapsedMs, cbPct, this);
+    ok = downloadPlainHttpUrl("http://cachefly.cachefly.net/1mb.test",
+                              TEST_BYTES, gotBytes, elapsedMs, cbPct, this);
   }
 
   portENTER_CRITICAL(&_mux);
@@ -261,10 +270,14 @@ void SpeedtestService::runTest() {
     _data.progressPct = 100;
     _data.phase = ST_DONE;
     strncpy(_data.statusMsg, "Completato", sizeof(_data.statusMsg) - 1);
+    _data.statusMsg[sizeof(_data.statusMsg) - 1] = '\0';
   } else {
     _data.phase = ST_ERROR;
     _data.progressPct = 0;
-    strncpy(_data.statusMsg, "Test fallito", sizeof(_data.statusMsg) - 1);
+    strncpy(_data.statusMsg,
+            (WiFi.status() == WL_CONNECTED) ? "Timeout server" : "Wi-Fi offline",
+            sizeof(_data.statusMsg) - 1);
+    _data.statusMsg[sizeof(_data.statusMsg) - 1] = '\0';
   }
   _running = false;
   portEXIT_CRITICAL(&_mux);

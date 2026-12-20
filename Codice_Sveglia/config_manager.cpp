@@ -20,6 +20,8 @@ void ConfigManager::setDefaults(AppConfig& cfg) {
 
   cfg.darkMode         = false;
   cfg.buzzerEnabled    = true;
+  cfg.buzzerTone       = BUZZ_TONE_CLASSIC;
+  cfg.screenTimeout    = SCR_TO_1M;
   cfg.autoBrightness   = true;
   cfg.manualBrightness = 190;
   cfg.tftRotation      = 1;
@@ -69,6 +71,10 @@ void ConfigManager::load(AppConfig& cfg) {
 
   cfg.darkMode         = prefs.getBool("dark", cfg.darkMode);
   cfg.buzzerEnabled    = prefs.getBool("buzz", cfg.buzzerEnabled);
+  cfg.buzzerTone       = prefs.getUChar("bztone", cfg.buzzerTone);
+  if (cfg.buzzerTone >= BUZZ_TONE_COUNT) cfg.buzzerTone = BUZZ_TONE_CLASSIC;
+  cfg.screenTimeout    = prefs.getUChar("scrto", cfg.screenTimeout);
+  if (cfg.screenTimeout >= SCR_TO_COUNT) cfg.screenTimeout = SCR_TO_1M;
   cfg.autoBrightness   = prefs.getBool("autol", cfg.autoBrightness);
   cfg.manualBrightness = prefs.getUChar("manb", cfg.manualBrightness);
   cfg.tftRotation      = prefs.getUChar("rot", cfg.tftRotation);
@@ -77,6 +83,8 @@ void ConfigManager::load(AppConfig& cfg) {
   cfg.ledPreset        = prefs.getUChar("lpre", cfg.ledPreset);
   if (cfg.ledPreset >= LED_PRESET_COUNT) cfg.ledPreset = LED_PRESET_WARM_BRAUN;
   cfg.ledBrightness    = prefs.getUChar("lbri", cfg.ledBrightness);
+  if (cfg.ledBrightness < 5) cfg.ledBrightness = 5;
+  if (cfg.ledBrightness > LED_MAX_SAFE_BRIGHTNESS) cfg.ledBrightness = LED_MAX_SAFE_BRIGHTNESS;
   cfg.ledCustomR       = prefs.getUChar("ledr", cfg.ledCustomR);
   cfg.ledCustomG       = prefs.getUChar("ledg", cfg.ledCustomG);
   cfg.ledCustomB       = prefs.getUChar("ledb", cfg.ledCustomB);
@@ -151,6 +159,8 @@ bool ConfigManager::save(const AppConfig& cfg) {
 
   putBoolIfChanged(prefs, "dark", cfg.darkMode);
   putBoolIfChanged(prefs, "buzz", cfg.buzzerEnabled);
+  putUCharIfChanged(prefs, "bztone", cfg.buzzerTone);
+  putUCharIfChanged(prefs, "scrto", cfg.screenTimeout);
   putBoolIfChanged(prefs, "autol", cfg.autoBrightness);
   putUCharIfChanged(prefs, "manb", cfg.manualBrightness);
   putUCharIfChanged(prefs, "rot", cfg.tftRotation);
@@ -194,6 +204,29 @@ bool ConfigManager::isInNightWindow(const AppConfig& cfg, uint8_t currentHour) {
   return (currentHour >= cfg.nightStartHour || currentHour < cfg.nightEndHour);
 }
 
+unsigned long ConfigManager::screenTimeoutMs(uint8_t mode) {
+  switch (mode) {
+    case SCR_TO_30S:   return 30000UL;
+    case SCR_TO_1M:    return 60000UL;
+    case SCR_TO_2M:    return 120000UL;
+    case SCR_TO_5M:    return 300000UL;
+    case SCR_TO_10M:   return 600000UL;
+    case SCR_TO_NEVER:
+    default:           return 0UL;
+  }
+}
+
+bool ConfigManager::isAnimatedLedPreset(uint8_t preset) {
+  return (preset == LED_PRESET_RAINBOW ||
+          preset == LED_PRESET_BREATHING ||
+          preset == LED_PRESET_COMET ||
+          preset == LED_PRESET_FIRE ||
+          preset == LED_PRESET_AURORA ||
+          preset == LED_PRESET_SUNSET ||
+          preset == LED_PRESET_TWINKLE ||
+          preset == LED_PRESET_COLOR_WIPE);
+}
+
 float ConfigManager::calcWindDownProgress(const AppConfig& cfg, bool hasValidTime,
                                           uint8_t hour, uint8_t minute, uint8_t second) {
   if (!hasValidTime || !cfg.nightModeEnabled || !cfg.windDownEnabled) return 0.0f;
@@ -218,6 +251,8 @@ size_t ConfigManager::exportBackupJson(const AppConfig& cfg, char* outBuf, size_
   doc["wifiSsid"]    = cfg.wifiSsid;
   doc["darkMode"]    = cfg.darkMode;
   doc["buzzerEn"]    = cfg.buzzerEnabled;
+  doc["buzzerTone"]  = cfg.buzzerTone;
+  doc["scrTimeout"]  = cfg.screenTimeout;
   doc["autoBri"]     = cfg.autoBrightness;
   doc["manBri"]      = cfg.manualBrightness;
   doc["tftRot"]      = cfg.tftRotation;
@@ -259,6 +294,14 @@ bool ConfigManager::importBackupJson(const char* jsonStr, AppConfig& cfg,
 
   if (doc["darkMode"].is<bool>())   cfg.darkMode = doc["darkMode"].as<bool>();
   if (doc["buzzerEn"].is<bool>())   cfg.buzzerEnabled = doc["buzzerEn"].as<bool>();
+  if (doc["buzzerTone"].is<int>()) {
+    const int bt = doc["buzzerTone"].as<int>();
+    if (bt >= 0 && bt < BUZZ_TONE_COUNT) cfg.buzzerTone = (uint8_t)bt;
+  }
+  if (doc["scrTimeout"].is<int>()) {
+    const int st = doc["scrTimeout"].as<int>();
+    if (st >= 0 && st < SCR_TO_COUNT) cfg.screenTimeout = (uint8_t)st;
+  }
   if (doc["autoBri"].is<bool>())    cfg.autoBrightness = doc["autoBri"].as<bool>();
   if (doc["manBri"].is<int>())      cfg.manualBrightness = (uint8_t)constrain(doc["manBri"].as<int>(), 20, 255);
 
@@ -274,7 +317,7 @@ bool ConfigManager::importBackupJson(const char* jsonStr, AppConfig& cfg,
     const int p = doc["ledPreset"].as<int>();
     if (p >= 0 && p < LED_PRESET_COUNT) cfg.ledPreset = (uint8_t)p;
   }
-  if (doc["ledBri"].is<int>()) cfg.ledBrightness = (uint8_t)constrain(doc["ledBri"].as<int>(), 5, 255);
+  if (doc["ledBri"].is<int>()) cfg.ledBrightness = (uint8_t)constrain(doc["ledBri"].as<int>(), 5, LED_MAX_SAFE_BRIGHTNESS);
   if (doc["ledR"].is<int>())   cfg.ledCustomR = (uint8_t)constrain(doc["ledR"].as<int>(), 0, 255);
   if (doc["ledG"].is<int>())   cfg.ledCustomG = (uint8_t)constrain(doc["ledG"].as<int>(), 0, 255);
   if (doc["ledB"].is<int>())   cfg.ledCustomB = (uint8_t)constrain(doc["ledB"].as<int>(), 0, 255);

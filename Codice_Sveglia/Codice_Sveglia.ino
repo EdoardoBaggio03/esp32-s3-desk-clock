@@ -48,7 +48,7 @@ static const char* const TZ_INFO = "CET-1CEST,M3.5.0,M10.5.0/3";
 #define DHT_PIN    5
 #define DHT_TYPE   DHT22
 #define LED_PIN    7   // WS2812B DIN (con resistenza 330 Ohm)
-#define BUZZER_PIN 21  // Buzzer passivo
+#define BUZZER_PIN 2  // Buzzer passivo
 
 // Striscia perimetrale da 14 LED WS2812B totali
 #define NUM_LEDS   14
