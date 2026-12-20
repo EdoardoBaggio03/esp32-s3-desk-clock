@@ -7,6 +7,12 @@
 
 class BuzzerAudio {
 public:
+  struct ToneStep {
+    uint16_t freq;
+    uint16_t durMs;
+    uint16_t gapMs;
+  };
+
   BuzzerAudio();
 
   void begin(uint8_t pin);
@@ -32,12 +38,6 @@ public:
   static const char* toneShortName(uint8_t toneProfile);
 
 private:
-  struct ToneStep {
-    uint16_t freq;
-    uint16_t durMs;
-    uint16_t gapMs;
-  };
-
   enum PlayMode : uint8_t {
     MODE_IDLE = 0,
     MODE_SEQ = 1,
