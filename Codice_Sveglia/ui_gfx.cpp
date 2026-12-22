@@ -1,5 +1,6 @@
 #include "ui_gfx.h"
 
+#include <esp_heap_caps.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,23 +18,26 @@ static inline uint8_t covToAlpha(float d) {
 // COSTRUTTORE / ALLOCAZIONE BUFFER
 // ==========================================
 AACanvas::AACanvas(int16_t w, int16_t h)
-    : Adafruit_GFX(w, h), _buf(nullptr) {}
+    : Adafruit_GFX(w, h), _buf(nullptr), _inPsram(false) {}
 
 AACanvas::~AACanvas() {
   if (_buf) {
     free(_buf);
     _buf = nullptr;
   }
+  _inPsram = false;
 }
 
 bool AACanvas::begin() {
   if (_buf) return true;
   const size_t bytes = (size_t)_width * (size_t)_height * sizeof(uint16_t);
-  if (psramFound()) {
-    _buf = (uint16_t*)ps_malloc(bytes);
-  }
-  if (!_buf) {
-    _buf = (uint16_t*)malloc(bytes);
+  _buf = static_cast<uint16_t*>(
+      heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (_buf) {
+    _inPsram = true;
+  } else {
+    _buf = static_cast<uint16_t*>(malloc(bytes));
+    _inPsram = false;
   }
   if (_buf) {
     memset(_buf, 0, bytes);
@@ -118,8 +122,13 @@ void AACanvas::pushRect(Adafruit_SPITFT& tft, int16_t x, int16_t y, int16_t w, i
 
   tft.startWrite();
   tft.setAddrWindow(x, y, w, h);
-  for (int16_t row = 0; row < h; row++) {
-    tft.writePixels(&_buf[(int32_t)(y + row) * _width + x], (uint32_t)w, true);
+  if (x == 0 && w == _width) {
+    // Striscia contigua a larghezza piena: singolo burst SPI velocissimo
+    tft.writePixels(&_buf[(int32_t)y * _width], (uint32_t)_width * (uint32_t)h, true);
+  } else {
+    for (int16_t row = 0; row < h; row++) {
+      tft.writePixels(&_buf[(int32_t)(y + row) * _width + x], (uint32_t)w, true);
+    }
   }
   tft.endWrite();
 }
@@ -398,13 +407,121 @@ void AACanvas::drawArcAA(float cx, float cy, float r, float startDeg, float endD
 }
 
 // ==========================================
-// CARD ARROTONDATA CON OMBRA E BORDO HAIRLINE
+// PANNELLO ARROTONDATO ANTI-ALIASED VELOCE + PILL PROGRESS
+// Calcola l'SDF esclusivamente nei 4 quadratini d'angolo (r x r) e usa fillRect intero
+// nel 95%+ dell'area interna: morbidezza sub-pixel senza penalità di frame-time!
 // ==========================================
+void AACanvas::drawTechPanel(int16_t x, int16_t y, int16_t w, int16_t h,
+                             uint16_t fill, uint16_t border,
+                             bool active, uint16_t accentCol,
+                             float radius) {
+  if (!_buf || w < 4 || h < 4) return;
+
+  const float maxR = 0.5f * (float)((w < h) ? w : h);
+  float r = clampf_ui(radius, 2.0f, maxR);
+  const int16_t ir = (int16_t)ceilf(r);
+  const bool hasBorder = (border != fill);
+
+  // 1. Riempimento intero velocissimo delle fasce rettangolari centrali (zero float)
+  const int16_t innerX0 = x + ir;
+  const int16_t innerX1 = x + w - ir; // esclusivo
+  const int16_t innerY0 = y + ir;
+  const int16_t innerY1 = y + h - ir; // esclusivo
+
+  if (innerX1 > innerX0) {
+    const int16_t topOff = hasBorder ? 1 : 0;
+    const int16_t midH   = h - (hasBorder ? 2 : 0);
+    if (midH > 0) {
+      fillRect(innerX0, y + topOff, innerX1 - innerX0, midH, fill);
+    }
+    if (hasBorder) {
+      writeFastHLine(innerX0, y, innerX1 - innerX0, border);
+      writeFastHLine(innerX0, y + h - 1, innerX1 - innerX0, border);
+    }
+  }
+
+  if (innerY1 > innerY0) {
+    const int16_t sideOff = hasBorder ? 1 : 0;
+    const int16_t sideW   = ir - sideOff;
+    if (sideW > 0) {
+      fillRect(x + sideOff, innerY0, sideW, innerY1 - innerY0, fill);
+      fillRect(innerX1, innerY0, sideW, innerY1 - innerY0, fill);
+    }
+    if (hasBorder) {
+      writeFastVLine(x, innerY0, innerY1 - innerY0, border);
+      writeFastVLine(x + w - 1, innerY0, innerY1 - innerY0, border);
+    }
+  }
+
+  // 2. Anti-aliasing sub-pixel solo nei 4 angoli (continuità tangente perfetta con i bordi dritti)
+  const float rad     = r;
+  const float cLeft   = (float)x + r - 0.5f;
+  const float cRight  = (float)(x + w) - r - 0.5f;
+  const float cTop    = (float)y + r - 0.5f;
+  const float cBottom = (float)(y + h) - r - 0.5f;
+
+  auto renderCorner = [&](int16_t xStart, int16_t xEnd, int16_t yStart, int16_t yEnd,
+                          float cx, float cy) {
+    for (int16_t py = yStart; py < yEnd; py++) {
+      if (py < 0 || py >= _height) continue;
+      const float dy = (float)py - cy;
+      const float dy2 = dy * dy;
+      for (int16_t px = xStart; px < xEnd; px++) {
+        if (px < 0 || px >= _width) continue;
+        const float dx = (float)px - cx;
+        const float dist = sqrtf(dx * dx + dy2);
+        const float dOuter = dist - rad;
+        if (dOuter >= 0.5f) continue;
+
+        const uint8_t outerAlpha = covToAlpha(dOuter);
+        if (!hasBorder) {
+          blendPixel(px, py, fill, outerAlpha);
+        } else {
+          // Bordo morbido da 1.0 px sfumato verso il riempimento interno
+          const float dInner = dist - (rad - 1.0f);
+          if (dInner <= -0.5f) {
+            _buf[(int32_t)py * _width + px] = fill;
+          } else if (dInner >= 0.5f) {
+            blendPixel(px, py, border, outerAlpha);
+          } else {
+            const uint8_t fillMix = covToAlpha(dInner);
+            const uint16_t edgeCol = blend565(fill, border, fillMix);
+            blendPixel(px, py, edgeCol, outerAlpha);
+          }
+        }
+      }
+    }
+  };
+
+  renderCorner(x, innerX0, y, innerY0, cLeft, cTop);
+  renderCorner(innerX1, x + w, y, innerY0, cRight, cTop);
+  renderCorner(x, innerX0, innerY1, y + h, cLeft, cBottom);
+  renderCorner(innerX1, x + w, innerY1, y + h, cRight, cBottom);
+
+  // 3. Pillola laterale morbida d'accento se il pannello è attivo (ben rientrata dalla curva)
+  if (active && h >= 28) {
+    const float pillH = clampf_ui((float)h * 0.46f, 12.0f, 38.0f);
+    const float pillY = (float)y + ((float)h - pillH) * 0.5f;
+    fillRoundRectAA((float)(x + 6), pillY, 3.2f, pillH, 1.6f, accentCol);
+  }
+}
+
+void AACanvas::drawPillProgress(int16_t x, int16_t y, int16_t w, int16_t h,
+                                float progress, uint16_t trackCol, uint16_t fillCol) {
+  if (w <= 0 || h <= 0) return;
+  const float r = (float)h * 0.5f;
+  fillRoundRectAA((float)x, (float)y, (float)w, (float)h, r, trackCol);
+  const float p = clampf_ui(progress, 0.0f, 1.0f);
+  if (p > 0.005f) {
+    const float fw = fmaxf((float)h, (float)w * p);
+    fillRoundRectAA((float)x, (float)y, fminf((float)w, fw), (float)h, r, fillCol);
+  }
+}
+
 void AACanvas::drawCard(int16_t x, int16_t y, int16_t w, int16_t h, float r,
                         uint16_t fill, uint16_t border, uint16_t shadow) {
-  fillRoundRectAA((float)x, (float)y + 2.0f, (float)w, (float)h, r, shadow);
-  fillRoundRectAA((float)x, (float)y, (float)w, (float)h, r, fill);
-  drawRoundRectAA((float)x + 0.5f, (float)y + 0.5f, (float)w - 1.0f, (float)h - 1.0f, r, 1.0f, border);
+  (void)shadow;
+  drawTechPanel(x, y, w, h, fill, border, false, 0, (r > 2.0f) ? r : 14.0f);
 }
 
 // ==========================================
@@ -496,6 +613,43 @@ void AACanvas::drawLeftTextInBox(const char* text, int16_t boxX, int16_t boxY,
   }
 
   const int16_t cx = boxX - x1;
+  const int16_t cy = boxY + (boxH - (int16_t)th) / 2 - y1;
+  setCursor(cx, cy);
+  print(toDraw);
+}
+
+void AACanvas::drawRightTextInBox(const char* text, int16_t boxX, int16_t boxY,
+                                  int16_t boxW, int16_t boxH,
+                                  const GFXfont* font, uint16_t color) {
+  if (!text || !text[0]) return;
+  setTextWrap(false);
+  setTextSize(1);
+  setFont(font);
+  setTextColor(color);
+
+  int16_t x1 = 0, y1 = 0;
+  uint16_t tw = 0, th = 0;
+  getTextBounds(text, 0, 0, &x1, &y1, &tw, &th);
+
+  char safeBuf[48];
+  const char* toDraw = text;
+  if ((int16_t)tw > boxW) {
+    size_t len = strlen(text);
+    if (len >= sizeof(safeBuf)) len = sizeof(safeBuf) - 1;
+    memcpy(safeBuf, text, len);
+    safeBuf[len] = '\0';
+    while (len > 3) {
+      len--;
+      safeBuf[len - 2] = '.';
+      safeBuf[len - 1] = '.';
+      safeBuf[len] = '\0';
+      getTextBounds(safeBuf, 0, 0, &x1, &y1, &tw, &th);
+      if ((int16_t)tw <= boxW) break;
+    }
+    toDraw = safeBuf;
+  }
+
+  const int16_t cx = boxX + boxW - (int16_t)tw - x1;
   const int16_t cy = boxY + (boxH - (int16_t)th) / 2 - y1;
   setCursor(cx, cy);
   print(toDraw);
@@ -831,6 +985,46 @@ void AACanvas::drawSpeedIconAA(float cx, float cy, float size, uint16_t color) {
   drawArcAA(cx, cy + size * 0.08f, r, 150.0f, 390.0f, t, color);
   fillCircleAA(cx, cy + size * 0.08f, t * 0.8f, color);
   drawCapsuleAA(cx, cy + size * 0.08f, cx + r * 0.58f, cy - r * 0.42f, t * 0.55f, color);
+}
+
+void AACanvas::drawCalendarIconAA(float cx, float cy, float size, uint16_t color) {
+  const float t = fmaxf(1.5f, size * 0.082f);
+  const float w = size * 0.76f;
+  const float h = size * 0.70f;
+  const float x = cx - w * 0.5f;
+  const float y = cy - h * 0.44f;
+  const float r = fmaxf(2.5f, size * 0.14f);
+
+  drawRoundRectAA(x, y, w, h, r, t, color);
+  // Barra intestazione calendario
+  drawCapsuleAA(x + t * 0.6f, y + h * 0.31f, x + w - t * 0.6f, y + h * 0.31f, t * 0.42f, color);
+  // Due anelli superiori arrotondati
+  drawCapsuleAA(cx - w * 0.24f, y - size * 0.10f, cx - w * 0.24f, y + size * 0.06f, t * 0.55f, color);
+  drawCapsuleAA(cx + w * 0.24f, y - size * 0.10f, cx + w * 0.24f, y + size * 0.06f, t * 0.55f, color);
+  // Punti evento interni
+  const float dr = fmaxf(1.2f, size * 0.055f);
+  fillCircleAA(cx - w * 0.20f, y + h * 0.56f, dr, color);
+  fillCircleAA(cx + w * 0.02f, y + h * 0.56f, dr, color);
+  fillCircleAA(cx + w * 0.24f, y + h * 0.56f, dr, color);
+  fillCircleAA(cx - w * 0.20f, y + h * 0.77f, dr, color);
+}
+
+void AACanvas::drawQrLinkIconAA(float cx, float cy, float size, uint16_t color) {
+  const float t = fmaxf(1.4f, size * 0.08f);
+  const float box = size * 0.31f;
+  const float off = size * 0.21f;
+  const float r   = fmaxf(1.8f, size * 0.08f);
+
+  // 3 finder arrotondati QR
+  drawRoundRectAA(cx - off - box * 0.5f, cy - off - box * 0.5f, box, box, r, t, color);
+  drawRoundRectAA(cx + off - box * 0.5f, cy - off - box * 0.5f, box, box, r, t, color);
+  drawRoundRectAA(cx - off - box * 0.5f, cy + off - box * 0.5f, box, box, r, t, color);
+  // Moduli dati arrotondati in basso a destra
+  const float dr = fmaxf(1.3f, size * 0.06f);
+  fillCircleAA(cx + off - dr * 1.4f, cy + off - dr * 1.4f, dr, color);
+  fillCircleAA(cx + off + dr * 1.4f, cy + off - dr * 1.4f, dr, color);
+  fillCircleAA(cx + off - dr * 1.4f, cy + off + dr * 1.4f, dr, color);
+  fillCircleAA(cx + off + dr * 1.4f, cy + off + dr * 1.4f, dr, color);
 }
 
 // ==========================================

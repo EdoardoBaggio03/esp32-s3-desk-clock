@@ -33,6 +33,20 @@ bool StatsLogger::begin() {
   return _fsReady;
 }
 
+void StatsLogger::clearAll() {
+  memset(&_store, 0, sizeof(_store));
+  _store.magic = STATS_MAGIC;
+  _accumHour = -1;
+  _tempSum = 0.0f;
+  _humSum = 0.0f;
+  _sampleCount = 0;
+  _pomoInCurrentHour = 0;
+  _accumEpoch = 0;
+  if (_fsReady && LittleFS.exists(STATS_PATH)) {
+    LittleFS.remove(STATS_PATH);
+  }
+}
+
 bool StatsLogger::loadFromFs() {
   if (!_fsReady || !LittleFS.exists(STATS_PATH)) return false;
   File f = LittleFS.open(STATS_PATH, "r");
@@ -216,7 +230,7 @@ size_t StatsLogger::writeStatsJson(uint32_t todayKey, char* outBuf, size_t outCa
 }
 
 void StatsLogger::streamCsv(WebServer& server) const {
-  server.sendHeader("Content-Disposition", "attachment; filename=\"deskclock_7d.csv\"");
+  server.sendHeader("Content-Disposition", "attachment; filename=\"svegliamimo_7d.csv\"");
   server.sendHeader("Cache-Control", "no-cache");
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.send(200, "text/csv; charset=utf-8", "");
@@ -236,8 +250,11 @@ void StatsLogger::streamCsv(WebServer& server) const {
       time_t ep = (time_t)r.epoch;
       struct tm tmv;
       localtime_r(&ep, &tmv);
-      snprintf(isoBuf, sizeof(isoBuf), "%04d-%02d-%02d %02d:00",
-               tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday, tmv.tm_hour);
+      snprintf(isoBuf, sizeof(isoBuf), "%04u-%02u-%02u %02u:00",
+               (unsigned)((tmv.tm_year + 1900) % 10000),
+               (unsigned)((tmv.tm_mon + 1) % 100),
+               (unsigned)(tmv.tm_mday % 100),
+               (unsigned)(tmv.tm_hour % 100));
     } else {
       snprintf(isoBuf, sizeof(isoBuf), "ora_%u", (unsigned)(i + 1));
     }

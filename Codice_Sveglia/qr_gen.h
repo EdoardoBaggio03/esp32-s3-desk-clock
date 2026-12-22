@@ -3,11 +3,11 @@
 
 #include <stdint.h>
 
-// Generatore QR Code compatto (ISO/IEC 18004, Byte Mode, ECC Low, Versioni 2 e 3)
-// Supporta URL fino a 53 caratteri (es. http://192.168.1.100 o http://deskclock.local)
+// Generatore QR Code compatto (ISO/IEC 18004, Byte Mode, ECC Low, Versioni 2..5)
+// Supporta URL fino a 106 caratteri (inclusi URL di pairing ~63 caratteri in Versione 4 = 33x33)
 class QrCode {
 public:
-  static constexpr uint8_t MAX_SIZE = 29; // Versione 3 = 29x29
+  static constexpr uint8_t MAX_SIZE = 37; // Versione 5 = 37x37 (Versione 4 = 33x33)
 
   QrCode() : _size(0) {}
 

@@ -61,10 +61,14 @@ uint8_t LedEffects::nextRand8() {
   return (uint8_t)(x & 0xFFU);
 }
 
-void LedEffects::getBasePresetRgb(const AppConfig& cfg, bool pomoRunning,
+void LedEffects::getBasePresetRgb(const AppConfig& cfg, bool pomoRunning, uint8_t pomoPhase,
                                   uint8_t& r, uint8_t& g, uint8_t& b) {
   if (pomoRunning && cfg.ledPreset == LED_PRESET_WARM_BRAUN) {
-    r = 255; g = 95; b = 15;
+    if (pomoPhase == POMO_FOCUS) {
+      r = 255; g = 95; b = 15;   // Arancio Focus
+    } else {
+      r = 45;  g = 210; b = 145; // Verde/Acqua rilassante per pausa Pomodoro
+    }
     return;
   }
   switch (cfg.ledPreset) {
@@ -116,23 +120,33 @@ uint32_t LedEffects::lerpRgb(Adafruit_NeoPixel& strip,
   return strip.Color(r, g, b);
 }
 
+static void renderSunriseStrip(Adafruit_NeoPixel& strip, uint8_t ledCount, float prog) {
+  if (prog < 0.0f) prog = 0.0f;
+  if (prog > 1.0f) prog = 1.0f;
+
+  // Rampa graduale: rosso caldo -> arancio -> bianco caldo fino al cap sicurezza 180
+  const uint8_t bri = (uint8_t)(18.0f + prog * (float)(LED_MAX_SAFE_BRIGHTNESS - 18));
+  const uint8_t r = 255;
+  const uint8_t g = (uint8_t)(38.0f + prog * 182.0f);
+  const uint8_t b = (uint8_t)(prog * prog * 145.0f);
+
+  strip.setBrightness(bri);
+  const uint32_t col = strip.Color(r, g, b);
+  for (uint8_t i = 0; i < ledCount; i++) strip.setPixelColor(i, col);
+  strip.show();
+}
+
 void LedEffects::update(Adafruit_NeoPixel& strip, const AppConfig& cfg,
                         const LedRenderContext& ctx, unsigned long now) {
-  // 1. Priorità massima: Effetto alba graduale durante la sveglia (60s, cap sicuro 5V)
+  // 1. Priorità massima: Effetto alba durante la sveglia (100% se pre-alba attiva, altrimenti rampa 60s)
   if (ctx.alarmRinging) {
-    const unsigned long elapsed = now - ctx.alarmStartMs;
-    float prog = (float)elapsed / 60000.0f;
-    if (prog > 1.0f) prog = 1.0f;
-
-    const uint8_t bri = (uint8_t)(28.0f + prog * (float)(LED_MAX_SAFE_BRIGHTNESS - 28));
-    const uint8_t r = 255;
-    const uint8_t g = (uint8_t)(45.0f + prog * 175.0f);
-    const uint8_t b = (uint8_t)(prog * 140.0f);
-
-    strip.setBrightness(bri);
-    const uint32_t col = strip.Color(r, g, b);
-    for (uint8_t i = 0; i < LED_COUNT; i++) strip.setPixelColor(i, col);
-    strip.show();
+    float prog = 1.0f;
+    if (!ctx.alarmHasPreSunrise) {
+      const unsigned long elapsed = now - ctx.alarmStartMs;
+      prog = (float)elapsed / 60000.0f;
+      if (prog > 1.0f) prog = 1.0f;
+    }
+    renderSunriseStrip(strip, LED_COUNT, prog);
     return;
   }
 
@@ -144,6 +158,12 @@ void LedEffects::update(Adafruit_NeoPixel& strip, const AppConfig& cfg,
     const uint32_t col = strip.Color(255, (uint8_t)(70.0f + wave * 90.0f), 10);
     for (uint8_t i = 0; i < LED_COUNT; i++) strip.setPixelColor(i, col);
     strip.show();
+    return;
+  }
+
+  // 2b. Alba anticipata (pre-sunrise prima del buzzer: scavalca Auto-Sleep e Modalità Notte sui soli LED)
+  if (ctx.preSunriseProgress > 0.0f) {
+    renderSunriseStrip(strip, LED_COUNT, ctx.preSunriseProgress);
     return;
   }
 
@@ -169,12 +189,16 @@ void LedEffects::update(Adafruit_NeoPixel& strip, const AppConfig& cfg,
     return;
   }
 
-  const uint8_t bri = computeSafeBrightness(cfg, ctx.smoothLdr);
+  uint8_t bri = computeSafeBrightness(cfg, ctx.smoothLdr);
+  // Durante lo Speedtest Wi-Fi limita temporaneamente l'assorbimento dei 13 LED (anti-brownout 5V)
+  if (ctx.speedtestActive && bri > 28) {
+    bri = 28;
+  }
 
   // 5. Wind-Down Mode (30 min prima della Modalità Notte)
   if (ctx.windDownProgress > 0.0f) {
     uint8_t baseR, baseG, baseB;
-    getBasePresetRgb(cfg, ctx.pomoRunning, baseR, baseG, baseB);
+    getBasePresetRgb(cfg, ctx.pomoRunning, ctx.pomoPhase, baseR, baseG, baseB);
     const float p = ctx.windDownProgress;
     const uint8_t r = (uint8_t)((float)baseR + (255.0f - (float)baseR) * p);
     const uint8_t g = (uint8_t)((float)baseG + (60.0f  - (float)baseG) * p);
@@ -207,7 +231,7 @@ void LedEffects::update(Adafruit_NeoPixel& strip, const AppConfig& cfg,
     case LED_PRESET_BREATHING: {
       // Dissolvenza sinusoidale morbida (periodo 4.5s) sul colore scelto
       uint8_t r, g, b;
-      getBasePresetRgb(cfg, ctx.pomoRunning, r, g, b);
+      getBasePresetRgb(cfg, ctx.pomoRunning, ctx.pomoPhase, r, g, b);
       const float phase = ((float)(now % 4500UL) / 4500.0f) * 6.2831853f;
       const float breath = 0.14f + 0.86f * (0.5f - 0.5f * cosf(phase));
       const uint32_t col = strip.Color(
@@ -377,7 +401,7 @@ void LedEffects::update(Adafruit_NeoPixel& strip, const AppConfig& cfg,
     default: {
       // Preset statici (Caldo Braun, Focus Arancio, Relax Blu, Custom Web)
       uint8_t r, g, b;
-      getBasePresetRgb(cfg, ctx.pomoRunning, r, g, b);
+      getBasePresetRgb(cfg, ctx.pomoRunning, ctx.pomoPhase, r, g, b);
       const uint32_t col = strip.Color(r, g, b);
       for (uint8_t i = 0; i < LED_COUNT; i++) strip.setPixelColor(i, col);
       break;

@@ -3,6 +3,7 @@
 .pioenvs/
 .piolibdeps/
 build/
+.build/
 *.hex
 *.bin
 *.elf
@@ -11,7 +12,9 @@ build/
 *.d
 *.a
 
-# --- Secrets / Wi-Fi Credentials ---
+# --- Secrets / Wi-Fi & Cloud Credentials ---
+**/cloud_secrets.h
+Codice_Sveglia/cloud_secrets.h
 firmware/secrets.h
 firmware/include/secrets.h
 firmware/src/secrets.h

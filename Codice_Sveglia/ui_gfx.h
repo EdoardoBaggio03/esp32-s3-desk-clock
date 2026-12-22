@@ -14,9 +14,10 @@ public:
   AACanvas(int16_t w, int16_t h);
   ~AACanvas();
 
-  // Alloca il framebuffer RGB565 (preferisce PSRAM se attiva, altrimenti DRAM)
+  // Alloca il framebuffer RGB565 (150 KB) in 8 MB OPI PSRAM (fallback automatico DRAM)
   bool begin();
   bool isReady() const { return _buf != nullptr; }
+  bool isInPsram() const { return _inPsram; }
 
   // Override Adafruit_GFX per rendering veloce su buffer
   void drawPixel(int16_t x, int16_t y, uint16_t color) override;
@@ -42,7 +43,17 @@ public:
   void drawCapsuleAA(float x0, float y0, float x1, float y1, float radius, uint16_t color);
   void drawArcAA(float cx, float cy, float r, float startDeg, float endDeg, float thickness, uint16_t color);
 
-  // Card arrotondata con ombra soffusa e bordo hairline anti-aliased
+  // Pannello morbido arrotondato anti-aliased veloce (calcola SDF solo nei 4 angoli, zero drop-shadow pesanti)
+  void drawTechPanel(int16_t x, int16_t y, int16_t w, int16_t h,
+                     uint16_t fill, uint16_t border,
+                     bool active = false, uint16_t accentCol = 0,
+                     float radius = 14.0f);
+
+  // Barra di progresso pill con estremità arrotondate morbide
+  void drawPillProgress(int16_t x, int16_t y, int16_t w, int16_t h,
+                        float progress, uint16_t trackCol, uint16_t fillCol);
+
+  // Card arrotondata morbida anti-aliased
   void drawCard(int16_t x, int16_t y, int16_t w, int16_t h, float r,
                 uint16_t fill, uint16_t border, uint16_t shadow);
 
@@ -57,7 +68,12 @@ public:
                          int16_t boxW, int16_t boxH,
                          const GFXfont* font, uint16_t color);
 
-  // Cifre vettoriali arrotondate anti-aliased (stile Braun / Apple)
+  // Testo allineato a destra e centrato verticalmente dentro un box
+  void drawRightTextInBox(const char* text, int16_t boxX, int16_t boxY,
+                          int16_t boxW, int16_t boxH,
+                          const GFXfont* font, uint16_t color);
+
+  // Cifre vettoriali arrotondate anti-aliased (stile Braun / Teenage Engineering)
   void drawRoundedDigitAA(uint8_t digit, float x, float y, float w, float h,
                           float stroke, uint16_t color);
   void drawTimeDisplayAA(uint8_t leftVal, uint8_t rightVal,
@@ -82,6 +98,8 @@ public:
   void drawGlobeIconAA(float cx, float cy, float size, uint16_t color);
   void drawBreathIconAA(float cx, float cy, float size, uint16_t color);
   void drawSpeedIconAA(float cx, float cy, float size, uint16_t color);
+  void drawCalendarIconAA(float cx, float cy, float size, uint16_t color);
+  void drawQrLinkIconAA(float cx, float cy, float size, uint16_t color);
 
   // Rendering QR Code nitido centrato in un box
   void drawQrCode(const QrCode& qr, int16_t boxX, int16_t boxY, int16_t boxW, int16_t boxH,
@@ -89,6 +107,7 @@ public:
 
 private:
   uint16_t* _buf;
+  bool _inPsram;
 };
 
 #endif // UI_GFX_H

@@ -30,10 +30,11 @@ public:
   SpeedtestData getData() const;
 
 private:
-  // 8 KB stack dedicati per HTTP leggero (senza TLS/mbedTLS) su Core 1
-  static constexpr uint32_t TASK_STACK_BYTES = 8192;
+  // Stack 10 KB per task dedicato su Core 1 + buffer chunk allocato in OPI PSRAM
+  static constexpr uint32_t TASK_STACK_BYTES = 10240;
   static constexpr uint32_t TEST_BYTES       = 262144; // 256 KB
-  static constexpr uint32_t MIN_FREE_HEAP    = 20480;  // Guardrail anti-OOM
+  static constexpr uint32_t PSRAM_CHUNK_SIZE = 4096;   // 4 KB in OPI PSRAM
+  static constexpr uint32_t MIN_FREE_HEAP    = 24576;  // Guardrail DRAM interna
 
   mutable portMUX_TYPE _mux;
   SpeedtestData _data;

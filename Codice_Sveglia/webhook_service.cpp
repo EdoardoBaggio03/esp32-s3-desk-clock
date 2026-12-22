@@ -83,21 +83,30 @@ void WebhookService::runWorker() {
         sendJob(job);
       }
     } else {
-      bool done = false;
-      portENTER_CRITICAL(&_mux);
       if (uxQueueMessagesWaiting(_queue) == 0) {
+        portENTER_CRITICAL(&_mux);
         _workerRunning = false;
-        done = true;
+        portEXIT_CRITICAL(&_mux);
+        // Ricontrolla fuori dallo spinlock per evitare race condition senza lock annidati
+        if (uxQueueMessagesWaiting(_queue) == 0) {
+          break;
+        }
+        bool reclaimed = false;
+        portENTER_CRITICAL(&_mux);
+        if (!_workerRunning) {
+          _workerRunning = true;
+          reclaimed = true;
+        }
+        portEXIT_CRITICAL(&_mux);
+        if (!reclaimed) break;
       }
-      portEXIT_CRITICAL(&_mux);
-      if (done) break;
     }
   }
 }
 
 void WebhookService::sendJob(const WebhookJob& job) {
   JsonDocument doc;
-  doc["device"] = "deskclock";
+  doc["device"] = "svegliamimo";
   doc["event"]  = job.event;
   doc["value"]  = job.valueInt;
   if (job.sensorValid) {

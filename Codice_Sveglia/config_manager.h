@@ -4,6 +4,12 @@
 #include <Arduino.h>
 #include <stdint.h>
 
+// Versione firmware SemVer (confrontata con /api/device/update dal servizio OTA remoto)
+#define FW_VERSION "1.1.0"
+
+// Confronto SemVer sicuro: >0 se a>b, 0 se uguali, <0 se a<b
+int compareSemVer(const char* a, const char* b);
+
 // Limite sicuro luminosità LED WS2812B (13 LED) per evitare cali di tensione sui 5V / brownout
 static constexpr uint8_t LED_MAX_SAFE_BRIGHTNESS = 180;
 
@@ -34,6 +40,13 @@ enum ScreenTimeout : uint8_t {
   SCR_TO_COUNT = 6
 };
 
+enum Watchface : uint8_t {
+  WF_BRAUN  = 0,  // Default: stile Braun attuale
+  WF_FLIP   = 1,  // Flip Clock retrò a palette
+  WF_ANALOG = 2,  // Analogico minimal stile Braun
+  WF_COUNT  = 3
+};
+
 enum BuzzerTone : uint8_t {
   BUZZ_TONE_CLASSIC = 0,  // Beep singolo cadenzato
   BUZZ_TONE_DOUBLE  = 1,  // Doppio beep rapido con pausa
@@ -44,13 +57,55 @@ enum BuzzerTone : uint8_t {
   BUZZ_TONE_COUNT   = 6
 };
 
+// Numero massimo di reti Wi-Fi memorizzabili in NVS
+static constexpr uint8_t WIFI_MAX_NETWORKS = 4;
+
+// Numero di slot Sveglia Pro memorizzabili in NVS
+static constexpr uint8_t ALARM_SLOT_COUNT = 3;
+
+// Convenzione daysMask allineata a tm_wday: bit 0=Dom, 1=Lun, ..., 6=Sab
+static constexpr uint8_t ALARM_DAYS_ONCE    = 0x00; // Una tantum (auto-OFF dopo lo scatto)
+static constexpr uint8_t ALARM_DAYS_WEEKDAY = 0x3E; // Lun-Ven (bit 1..5)
+static constexpr uint8_t ALARM_DAYS_WEEKEND = 0x41; // Sab-Dom (bit 6, 0)
+static constexpr uint8_t ALARM_DAYS_ALL     = 0x7F; // Tutti i giorni
+
+struct AlarmSlot {
+  bool enabled;
+  uint8_t hour;      // 0..23
+  uint8_t minute;    // 0..59
+  uint8_t daysMask;  // bit 0=Dom..bit 6=Sab; 0x00=una tantum
+};
+
+struct NextAlarmInfo {
+  bool found;
+  uint8_t slotIdx;
+  uint8_t hour;
+  uint8_t minute;
+  uint32_t secondsUntil; // 0..604800, oppure 0xFFFFFFFFUL se ora NTP non valida
+};
+
+enum PomoPhase : uint8_t {
+  POMO_FOCUS       = 0,
+  POMO_SHORT_BREAK = 1,
+  POMO_LONG_BREAK  = 2
+};
+
+struct WifiNetworkEntry {
+  char ssid[33];
+  char pass[65];
+};
+
 struct AppConfig {
-  // Wi-Fi
+  // Wi-Fi (wifiSsid/wifiPass restano sincronizzati con la rete attiva per retrocompatibilità)
   char wifiSsid[33];
   char wifiPass[65];
+  WifiNetworkEntry wifiNets[WIFI_MAX_NETWORKS];
+  uint8_t wifiNetCount;     // 0..WIFI_MAX_NETWORKS
+  uint8_t wifiActiveIdx;    // indice preferito in wifiNets[]
 
   // Sistema & Display
   bool darkMode;
+  uint8_t watchface;        // Watchface (0=Braun, 1=Flip, 2=Analog)
   bool buzzerEnabled;
   uint8_t buzzerTone;       // BuzzerTone (0..BUZZ_TONE_COUNT-1)
   uint8_t screenTimeout;    // ScreenTimeout (0..SCR_TO_COUNT-1)
@@ -71,13 +126,17 @@ struct AppConfig {
   uint8_t nightEndHour;     // 0..23 (default 7)
   bool windDownEnabled;     // sfuma LED verso ambra/rosso 30 min prima della notte
 
-  // Pomodoro
-  uint8_t pomoMinutes;      // 5..60
+  // Pomodoro a cicli automatici
+  uint8_t pomoMinutes;      // 5..60 (default 25)
+  bool    pomoCycles;       // true = cicli automatici Focus/Pausa (default true)
+  uint8_t pomoShortBreak;   // 1..15 min (default 5)
+  uint8_t pomoLongBreak;    // 5..45 min (default 15)
+  uint8_t pomoLongEvery;    // 2..8 sessioni Focus prima della pausa lunga (default 4)
 
-  // Sveglia
-  bool alarmEnabled;
-  uint8_t alarmHour;        // 0..23
-  uint8_t alarmMinute;      // 0..59
+  // Sveglia Pro (3 slot, giorni, Snooze, alba anticipata)
+  AlarmSlot alarms[ALARM_SLOT_COUNT];
+  uint8_t alarmSnoozeMin;   // 0=OFF, 5, 9, 10, 15 (default 9)
+  uint8_t alarmSunriseMin;  // 0, 5, 10, 15 min prima del buzzer (default 10)
 
   // Meteo Open-Meteo
   float weatherLat;
@@ -89,6 +148,10 @@ struct AppConfig {
   bool whPomoStart;
   bool whPomoEnd;
   bool whAlarmStart;
+
+  // Google Calendar ("Sveglia Mimo")
+  bool calReminder10m;      // Promemoria discreto LED + micro-tick 10 min prima dell'evento
+  bool calUnpairPending;    // True se Factory Reset eseguito offline: scollega Calendar al prox Wi-Fi
 };
 
 class ConfigManager {
@@ -96,6 +159,11 @@ public:
   void setDefaults(AppConfig& cfg);
   void load(AppConfig& cfg);
   bool save(const AppConfig& cfg);
+
+  // Cancella integralmente il namespace NVS ("deskclock_v1"), imposta 0 reti Wi-Fi per AP Setup
+  // e salva opzionalmente solo calUnpairPending=true se il reset avviene offline
+  bool factoryResetNvs(bool setCalUnpairPending);
+  bool setCalUnpairPending(bool pending);
 
   static bool isInNightWindow(const AppConfig& cfg, uint8_t currentHour);
 
@@ -108,6 +176,27 @@ public:
   // Restituisce 0.0 se fuori dal Wind-Down, oppure 0.0..1.0 nei 30 min prima di nightStartHour
   static float calcWindDownProgress(const AppConfig& cfg, bool hasValidTime,
                                     uint8_t hour, uint8_t minute, uint8_t second);
+
+  // Helper Sveglia Pro: sanitizzazione Snooze/Alba, preset giorni e calcolo prossima sveglia
+  static uint8_t sanitizeSnoozeMin(int val);
+  static uint8_t sanitizeSunriseMin(int val);
+  static uint8_t stepSnoozeMin(uint8_t current, int dir);
+  static uint8_t stepSunriseMin(uint8_t current, int dir);
+  static uint8_t stepAlarmDaysPreset(uint8_t currentMask, int dir);
+  static const char* alarmDaysLabel(uint8_t mask);
+  static NextAlarmInfo findNextAlarm(const AppConfig& cfg, bool hasValidTime,
+                                     uint8_t curWday, uint8_t curHour,
+                                     uint8_t curMin, uint8_t curSec);
+
+  // Gestione multi-rete Wi-Fi (max 4 reti in NVS, retrocompatibile)
+  static bool isValidWifiSsid(const char* ssid);
+  static bool isValidWifiPass(const char* pass);
+  static void syncActiveWifiFields(AppConfig& cfg);
+  static int  findWifiNetwork(const AppConfig& cfg, const char* ssid);
+  static bool upsertWifiNetwork(AppConfig& cfg, const char* ssid, const char* pass,
+                                bool keepExistingPassIfEmpty = false);
+  static bool selectWifiNetwork(AppConfig& cfg, const char* ssid);
+  static bool deleteWifiNetwork(AppConfig& cfg, const char* ssid);
 
   // Serializza tutte le impostazioni in JSON per Backup (esclude wifiPass per sicurezza)
   static size_t exportBackupJson(const AppConfig& cfg, char* outBuf, size_t outCap);

@@ -39,6 +39,7 @@ public:
 
   bool begin();
   bool isFsMounted() const { return _fsReady; }
+  void clearAll();
 
   // Chiamata ad ogni lettura valida del DHT22: accumula in RAM e salva su LittleFS 1 volta/ora
   void onClimateSample(float tempC, float humPct, bool hasValidTime, time_t nowEpoch, uint8_t currentHour);

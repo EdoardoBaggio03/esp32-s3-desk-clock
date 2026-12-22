@@ -9,12 +9,16 @@
 struct LedRenderContext {
   bool alarmRinging;
   unsigned long alarmStartMs;
+  bool alarmHasPreSunrise; // True se alrsun > 0 (alba già al 100% allo scatto)
+  float preSunriseProgress; // 0.0 = inattiva, >0.0..1.0 = alba anticipata prima del buzzer
   bool timerRinging;
   bool isSleeping;
   bool nightActive;
+  bool speedtestActive;    // Attenua i 13 LED durante burst TX/RX Wi-Fi anti-brownout
   bool breathActive;
   uint8_t breathStep;      // 0..100
   bool pomoRunning;
+  uint8_t pomoPhase;       // PomoPhase (0=FOCUS, 1=SHORT_BREAK, 2=LONG_BREAK)
   float windDownProgress;  // 0.0..1.0
   int smoothLdr;
 };
@@ -43,7 +47,7 @@ private:
   uint32_t _prngState;
 
   uint8_t nextRand8();
-  static void getBasePresetRgb(const AppConfig& cfg, bool pomoRunning,
+  static void getBasePresetRgb(const AppConfig& cfg, bool pomoRunning, uint8_t pomoPhase,
                                uint8_t& r, uint8_t& g, uint8_t& b);
   static uint8_t computeSafeBrightness(const AppConfig& cfg, int smoothLdr);
   static uint32_t lerpRgb(Adafruit_NeoPixel& strip,

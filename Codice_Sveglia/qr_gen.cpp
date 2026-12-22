@@ -15,9 +15,9 @@ static uint8_t gfMul(uint8_t a, uint8_t b) {
   return res;
 }
 
-// Calcola i byte Reed-Solomon per 1 blocco (ecLen <= 15)
+// Calcola i byte Reed-Solomon per 1 blocco (ecLen <= 30)
 static void rsCompute(const uint8_t* data, uint8_t dataLen, uint8_t* ecOut, uint8_t ecLen) {
-  uint8_t gen[16];
+  uint8_t gen[32];
   memset(gen, 0, sizeof(gen));
   gen[ecLen - 1] = 1;
 
@@ -184,18 +184,33 @@ int32_t QrCode::calcPenalty() const {
 bool QrCode::encodeText(const char* text) {
   if (!text) return false;
   const size_t len = strlen(text);
-  if (len == 0 || len > 53) {
+  if (len == 0 || len > 106) {
     _size = 0;
     return false;
   }
 
-  // Seleziona versione 2 (<=32 byte) o versione 3 (<=53 byte)
-  const bool useV3 = (len > 32);
-  _size = useV3 ? 29 : 25;
-  const uint8_t dataCap = useV3 ? 55 : 34;
-  const uint8_t ecLen   = useV3 ? 15 : 10;
-  const uint8_t alignPos = useV3 ? 22 : 18;
-  const uint8_t totalCodewords = dataCap + ecLen;
+  // Seleziona Versione 2..5 (ECC-Low, tutte a singolo blocco Reed-Solomon e 1 pattern allineamento)
+  uint8_t dataCap = 34;
+  uint8_t ecLen   = 10;
+  if (len <= 32) {
+    _size   = 25; // Versione 2
+    dataCap = 34;
+    ecLen   = 10;
+  } else if (len <= 53) {
+    _size   = 29; // Versione 3
+    dataCap = 55;
+    ecLen   = 15;
+  } else if (len <= 78) {
+    _size   = 33; // Versione 4 (~63 char URL di pairing Worker)
+    dataCap = 80;
+    ecLen   = 20;
+  } else {
+    _size   = 37; // Versione 5 (fino a 106 char)
+    dataCap = 108;
+    ecLen   = 26;
+  }
+  const uint8_t alignPos = (uint8_t)(_size - 7);
+  const uint8_t totalCodewords = (uint8_t)(dataCap + ecLen);
 
   memset(_modules, 0, sizeof(_modules));
   memset(_isFunc, 0, sizeof(_isFunc));
@@ -212,7 +227,7 @@ bool QrCode::encodeText(const char* text) {
   drawFormatBits(0); // Riserva aree formato
 
   // 2. Costruzione bitstream Byte Mode (0100) + len (8 bit) + payload + terminator + pad
-  uint8_t cw[72];
+  uint8_t cw[140];
   memset(cw, 0, sizeof(cw));
 
   uint16_t bitPos = 0;
